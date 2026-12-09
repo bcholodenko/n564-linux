@@ -48,5 +48,5 @@ install -m 755 "${BUSYBOX:-/tmp/rd/bin/busybox}" $MNT/usr/local/bin/busybox
 du -sh $MNT; df -h $MNT | tail -1
 umount $MNT; trap - EXIT
 e2fsck -fy $IMG >/dev/null || true
-img2simg $IMG $OUT/n564-debian-userdata.img
+python3 "$(dirname "$0")/raw2simg_basic.py" $IMG $OUT/n564-debian-userdata.img
 ls -l $OUT

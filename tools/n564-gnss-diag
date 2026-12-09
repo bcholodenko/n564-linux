@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-gnss-diag: inspect and unlock the modem's GPS engine (QMI LOC).
+
+Prints the engine lock, operation mode and NMEA types, then (unless
+--read-only) sets lock NONE, standalone mode and all NMEA types, injects the
+current UTC time, starts a session and prints engine / satellite / fix
+indications live. Stop gpsd and n564-gnss first:
+
+  sudo systemctl stop gpsd.socket gpsd n564-gnss
+  sudo python3 n564-gnss-diag            # Ctrl+C to stop
+  sudo systemctl start gpsd.socket n564-gnss gpsd
+
+gpsd.socket is what listens on port 2947; if it stays stopped, gpsd clients
+(Navigator, cgps) get "connection refused" until it is started or you reboot.
+"""
+import argparse
+import select
+import socket
+import struct
+import sys
+import time
+
+AF_QIPCRTR = getattr(socket, "AF_QIPCRTR", 42)
+QRTR_PORT_CTRL = 0xFFFFFFFE
+SVC_LOC = 16
+REQ, RESP, IND = 0, 2, 4
+
+MSG = {0x21: "RegisterEvents", 0x22: "Start", 0x23: "Stop", 0x24: "PositionReport",
+       0x25: "SvInfo", 0x26: "NMEA", 0x28: "InjectTimeRequest",
+       0x29: "InjectOrbitsRequest", 0x2A: "InjectPositionRequest", 0x2B: "EngineState",
+       0x2C: "FixRecurrence", 0x38: "InjectUtcTime", 0x3A: "SetEngineLock",
+       0x3B: "GetEngineLock", 0x3E: "SetNmeaTypes", 0x3F: "GetNmeaTypes",
+       0x4A: "SetOperationMode", 0x4B: "GetOperationMode"}
+LOCK = {1: "NONE", 2: "MI (mobile-initiated blocked)", 3: "MT", 4: "ALL (engine locked)"}
+OPMODE = {1: "DEFAULT", 2: "MSB", 3: "MSA", 4: "STANDALONE", 5: "CELLID", 6: "WWAN"}
+SESSION = {0: "SUCCESS", 1: "IN_PROGRESS", 2: "GENERAL_FAILURE", 3: "TIMEOUT",
+           4: "USER_ENDED", 5: "BAD_PARAMETER", 6: "PHONE_OFFLINE/ENGINE_LOCKED"}
+SYSTEM = {1: "GPS", 2: "GAL", 3: "SBAS", 4: "BDS", 5: "GLO"}
+SVSTAT = {0: "idle", 1: "search", 2: "TRACK"}
+NMEA_ALL = 0x7FFDFFFF
+
+
+def tlv(t, payload):
+    return struct.pack("<BH", t, len(payload)) + payload
+
+
+def tlvs(body):
+    out, i = {}, 0
+    while i + 3 <= len(body):
+        t, n = struct.unpack_from("<BH", body, i)
+        out[t] = body[i + 3:i + 3 + n]
+        i += 3 + n
+    return out
+
+
+class Loc:
+    def __init__(self):
+        self.s = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+        node = self.s.getsockname()[0]
+        self.s.sendto(struct.pack("<5I", 10, SVC_LOC, 0, 0, 0), (node, QRTR_PORT_CTRL))
+        self.addr = None
+        end = time.time() + 5
+        while time.time() < end and not self.addr:
+            if not select.select([self.s], [], [], 1)[0]:
+                continue
+            d, _ = self.s.recvfrom(4096)
+            cmd, svc, _, n, p = struct.unpack("<5I", d[:20])
+            if cmd == 4 and svc == SVC_LOC:
+                self.addr = (n, p)
+        if not self.addr:
+            sys.exit("QMI LOC service not found")
+        print("LOC service at node %d port %d" % self.addr)
+        self.txn = 1
+        self.pending = []
+
+    def send(self, msg, body=b""):
+        txn = self.txn
+        self.txn += 1
+        self.s.sendto(struct.pack("<BHHH", REQ, txn, msg, len(body)) + body, self.addr)
+        end = time.time() + 5
+        while time.time() < end:
+            if not select.select([self.s], [], [], 0.5)[0]:
+                continue
+            d, _ = self.s.recvfrom(65536)
+            kind, rtxn, rmsg, n = struct.unpack_from("<BHHH", d)
+            if kind == RESP and rtxn == txn:
+                r = tlvs(d[7:7 + n]).get(2, b"\0" * 4)
+                res, err = struct.unpack("<HH", r[:4])
+                return res == 0, err
+            self.pending.append(d)
+        return False, -1
+
+    def wait_ind(self, msg, timeout=5):
+        end = time.time() + timeout
+        for d in list(self.pending):
+            if struct.unpack_from("<BHHH", d)[2] == msg:
+                self.pending.remove(d)
+                return tlvs(d[7:])
+        while time.time() < end:
+            if not select.select([self.s], [], [], 0.5)[0]:
+                continue
+            d, _ = self.s.recvfrom(65536)
+            kind, _, m, n = struct.unpack_from("<BHHH", d)
+            if kind == IND and m == msg:
+                return tlvs(d[7:7 + n])
+            self.pending.append(d)
+        return None
+
+    def query(self, name, msg, tag=0x10):
+        ok, err = self.send(msg)
+        if not ok:
+            print("  %-16s request failed (error %d)" % (name, err))
+            return None
+        t = self.wait_ind(msg)
+        if t is None:
+            print("  %-16s no answer" % name)
+            return None
+        status = struct.unpack("<I", t[1][:4])[0] if 1 in t else 0
+        val = struct.unpack("<I", t[tag][:4])[0] if tag in t else None
+        return status, val
+
+    def setv(self, name, msg, body):
+        ok, err = self.send(msg, body)
+        t = self.wait_ind(msg) if ok else None
+        st = struct.unpack("<I", t[1][:4])[0] if t and 1 in t else None
+        print("  %-28s %s" % (name, "ok" if ok and st in (0, None) else
+                              "FAILED (resp error %s, ind status %s)" % (err if not ok else 0, st)))
+
+
+def describe(d):
+    kind, _, m, n = struct.unpack_from("<BHHH", d)
+    t = tlvs(d[7:7 + n])
+    now = time.strftime("%H:%M:%S")
+    if m == 0x2B and 1 in t:
+        st = struct.unpack("<i", t[1][:4])[0]
+        return "%s ENGINE %s" % (now, {1: "ON", 2: "OFF"}.get(st, st))
+    if m == 0x24:
+        st = struct.unpack("<I", t[1][:4])[0] if 1 in t else -1
+        s = "%s POSITION %s" % (now, SESSION.get(st, st))
+        if 0x10 in t and 0x11 in t:
+            lat = struct.unpack("<d", t[0x10])[0]
+            lon = struct.unpack("<d", t[0x11])[0]
+            s += " %.6f %.6f" % (lat, lon)
+            if 0x12 in t:
+                s += " ±%.0fm" % struct.unpack("<f", t[0x12])[0]
+            if 0x1B in t:
+                s += " alt %.0fm" % struct.unpack("<f", t[0x1B])[0]
+        if 0x2C in t:
+            s += " used %d" % struct.unpack_from("<B", t[0x2C])[0]
+        return s
+    if m == 0x25 and 0x10 in t:
+        raw = t[0x10]
+        cnt = raw[0]
+        sz = 4 + 4 + 2 + 1 + 4 + 1 + 4 + 4 + 4
+        sats = []
+        for i in range(cnt):
+            off = 1 + i * sz
+            if off + sz > len(raw):
+                break
+            valid, system, sv, health, status, nav, el, az, snr = struct.unpack_from(
+                "<IIHBIBfff", raw, off)
+            sats.append((SYSTEM.get(system, system), sv, SVSTAT.get(status, status), snr))
+        trk = sum(1 for s in sats if s[2] == "TRACK")
+        top = sorted(sats, key=lambda s: -s[3])[:8]
+        return "%s SATS %d seen, %d tracking: %s" % (now, len(sats), trk, " ".join(
+            "%s%d:%.0f" % (a, b, d) for a, b, c, d in top))
+    if m == 0x26 and 1 in t:
+        line = t[1].split(b"\0")[0].decode("ascii", "replace").strip()
+        return "%s NMEA %s" % (now, line) if "GSV" in line or "GGA" in line else None
+    if m == 0x28:
+        return "%s modem asks for TIME injection" % now
+    if m == 0x29:
+        return "%s modem asks for ORBIT (XTRA) data" % now
+    if m == 0x2A:
+        return "%s modem asks for a POSITION estimate" % now
+    return "%s %s" % (now, MSG.get(m, "msg 0x%04x" % m))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--read-only", action="store_true", help="only print the current settings")
+    ap.add_argument("--seconds", type=int, default=600)
+    a = ap.parse_args()
+
+    loc = Loc()
+    loc.send(0x20, tlv(0x01, struct.pack("<I", 2)))      # inform client revision
+    mask = 0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100
+    loc.send(0x21, tlv(0x01, struct.pack("<Q", mask)))
+
+    print("Current settings:")
+    r = loc.query("engine lock", 0x3B)
+    if r:
+        print("  engine lock      %s" % LOCK.get(r[1], r[1]))
+    r = loc.query("operation mode", 0x4B)
+    if r:
+        print("  operation mode   %s" % OPMODE.get(r[1], r[1]))
+    r = loc.query("NMEA types", 0x3F)
+    if r and r[1] is not None:
+        print("  NMEA types       0x%08x (GSV %s)" % (r[1], "on" if r[1] & 4 else "OFF"))
+    if a.read_only:
+        return
+
+    print("Applying:")
+    loc.setv("engine lock -> NONE", 0x3A, tlv(0x01, struct.pack("<I", 1)))
+    loc.setv("operation mode -> STANDALONE", 0x4A, tlv(0x01, struct.pack("<I", 4)))
+    loc.setv("NMEA types -> all", 0x3E, tlv(0x01, struct.pack("<I", NMEA_ALL)))
+    utc_ms = int(time.time() * 1000)
+    loc.setv("inject UTC time", 0x38, tlv(0x01, struct.pack("<Q", utc_ms)) +
+             tlv(0x02, struct.pack("<I", 1000)))
+    ok, err = loc.send(0x22, tlv(0x01, struct.pack("<B", 1)) +
+                       tlv(0x10, struct.pack("<I", 1)) + tlv(0x13, struct.pack("<I", 1000)))
+    print("  start session                %s" % ("ok" if ok else "FAILED (%d)" % err))
+    print("Live (Ctrl+C to stop):")
+    t_end = time.time() + a.seconds
+    last_sats = 0
+    try:
+        while time.time() < t_end:
+            for d in loc.pending:
+                s = describe(d)
+                if s:
+                    print(s, flush=True)
+            loc.pending = []
+            if not select.select([loc.s], [], [], 1)[0]:
+                continue
+            d, _ = loc.s.recvfrom(65536)
+            kind = d[0]
+            if kind != IND:
+                continue
+            s = describe(d)
+            if not s:
+                continue
+            if " SATS " in s:          # one satellite summary every 5 s is enough
+                if time.time() - last_sats < 5:
+                    continue
+                last_sats = time.time()
+            print(s, flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        loc.send(0x23, tlv(0x01, struct.pack("<B", 1)))
+        print("\nRestore normal GPS with:\n  sudo systemctl start gpsd.socket n564-gnss gpsd")
+
+
+if __name__ == "__main__":
+    main()

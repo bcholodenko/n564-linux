@@ -11,11 +11,14 @@
 /dts-v1/;
 
 #include "qcom-msm8909-pm8916.dtsi"
+#include "qcom-msm8909-gpu.dtsi"
+#include "qcom-msm8909-camera.dtsi"
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
+#include <dt-bindings/soc/qcom,memshare.h>
 
 / {
 	model = "MiTAC N564 (Mio chiron)";
@@ -55,7 +58,11 @@
 				 <&gcc GCC_MDSS_MDP_CLK>,
 				 <&gcc GCC_MDSS_BYTE0_CLK>,
 				 <&gcc GCC_MDSS_PCLK0_CLK>,
-				 <&gcc GCC_MDSS_ESC0_CLK>;
+				 <&gcc GCC_MDSS_ESC0_CLK>,
+				 /* MDP scans out through the apps SMMU: keep it clocked when
+				  * the camera, its only Linux user, powers down */
+				 <&gcc GCC_APSS_TCU_CLK>,
+				 <&gcc GCC_SMMU_CFG_CLK>;
 		};
 	};
 
@@ -67,6 +74,36 @@
 		framebuffer@83200000 {
 			reg = <0x83200000 (600 * 1024 * 3)>;
 			no-map;
+		};
+
+		/* 2 MiB the modem's GPS engine requests through memshare
+		 * (stock: qcom,memshare client "modem", peripheral-size 0x200000) */
+		gps_mem: gps {
+			size = <0x200000>;
+			alignment = <0x100000>;
+			alloc-ranges = <0x86800000 0x8000000>;
+			no-map;
+		};
+	};
+
+	/* Without this QMI service the modem's GPS engine never starts:
+	 * sessions fail every ~10 s with GENERAL_FAILURE and no satellites */
+	memshare {
+		compatible = "qcom,memshare";
+		qcom,legacy-client = <&memshare_gps>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		mpss@0 {
+			reg = <MEMSHARE_PROC_MPSS_V01>;
+			qcom,qrtr-node = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			memshare_gps: gps@0 {
+				reg = <0>;
+				memory-region = <&gps_mem>;
+			};
 		};
 	};
 
@@ -81,6 +118,15 @@
 
 		pinctrl-0 = <&backlight_en_default>;
 		pinctrl-names = "default";
+	};
+
+	battery: battery {
+		compatible = "simple-battery";
+		constant-charge-current-max-microamp = <1800000>;
+		constant-charge-voltage-max-microvolt = <4080000>;
+		charge-term-current-microamp = <100000>;
+		precharge-current-microamp = <250000>;
+		operating-range-celsius = <0 45>;
 	};
 
 	gpio-keys {
@@ -98,6 +144,17 @@
 		};
 	};
 
+	/* Same area the stock firmware uses; survives warm resets for crash logs */
+	reserved-memory {
+		ramoops@9ff00000 {
+			compatible = "ramoops";
+			reg = <0x9ff00000 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+		};
+	};
+
 	/* Touch controller power switch (downstream "touch,en-gpio" / C_TP_EN) */
 	ts_vdd: regulator-ts-vdd {
 		compatible = "regulator-fixed";
@@ -112,20 +169,151 @@
 		pinctrl-0 = <&ts_en_default>;
 		pinctrl-names = "default";
 	};
+
+	/* Rear camera rails (downstream CAMIF_DVDD_EN gpio83, CAM_DOVDD_EN gpio91) */
+	cam_dvdd: regulator-cam-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_dvdd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		vin-supply = <&pm8916_l2>;
+
+		gpio = <&tlmm 83 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+
+		pinctrl-0 = <&cam_dvdd_en_default>;
+		pinctrl-names = "default";
+	};
+
+	cam_dovdd: regulator-cam-dovdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_dovdd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&pm8916_l6>;
+
+		gpio = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+
+		pinctrl-0 = <&cam_dovdd_en_default>;
+		pinctrl-names = "default";
+	};
+};
+
+/* Sensor bus (downstream i2c-1) */
+&blsp_i2c1 {
+	status = "okay";
+
+	/*
+	 * ROHM RPR-0521 ambient light + proximity sensor. The stock DT also
+	 * lists a LiteOn LTR-553 @0x23 as a second-source part; Android bound
+	 * the RPR-0521 on this unit.
+	 */
+	light-sensor@38 {
+		compatible = "rohm,rpr0521";
+		reg = <0x38>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <94 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-0 = <&als_irq_default>;
+		pinctrl-names = "default";
+	};
 };
 
 /* Charger + fuel gauge bus (downstream i2c-4) */
+/* Rear camera bus (downstream i2c@78b7000, 400 kHz) */
+&blsp_i2c3 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* OmniVision OV8856, 8-bit address 0x6c */
+	camera@36 {
+		compatible = "ovti,ov8856";
+		reg = <0x36>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		clock-names = "xvclk";
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+		dovdd-supply = <&cam_dovdd>;
+		avdd-supply = <&pm8916_l10>;
+		dvdd-supply = <&cam_dvdd>;
+
+		pinctrl-0 = <&cam_mclk0_default &cam_rear_reset_default>;
+		pinctrl-names = "default";
+
+		lens-focus = <&cam_focus>;
+		orientation = <1>;	/* back */
+		/* Raw frames arrive rotated 180 degrees relative to the landscape UI */
+		rotation = <180>;
+
+		port {
+			ov8856_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <720000000 360000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	/* Dongwoon DW9714 voice-coil focus motor, 8-bit address 0x18 */
+	cam_focus: camera-lens@c {
+		compatible = "dongwoon,dw9714";
+		reg = <0x0c>;
+		vcc-supply = <&pm8916_l10>;
+	};
+};
+
+/* Rear camera: CSIPHY0 lanes 0 and 2, clock on lane 1 (stock lane mask 0x7) */
+&camss {
+	vdda-supply = <&pm8916_l2>;
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				clock-lanes = <1>;
+				data-lanes = <0 2>;
+				remote-endpoint = <&ov8856_ep>;
+			};
+		};
+	};
+};
+
 &blsp_i2c4 {
 	status = "okay";
 
 	/*
-	 * SMB358 charger @0x57 is intentionally left out for the first boot:
-	 * the chip keeps charging with its own defaults.
+	 * Values mirror the stock (downstream) configuration: 1.8 A fast charge,
+	 * 4.08 V float, 100 mA termination. Input limits kept moderate.
 	 */
+	charger@57 {
+		compatible = "summit,smb358";
+		reg = <0x57>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <58 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-0 = <&charger_irq_default>;
+		pinctrl-names = "default";
+
+		monitored-battery = <&battery>;
+
+		summit,enable-usb-charging;
+		summit,enable-mains-charging;
+		summit,usb-current-limit-microamp = <1500000>;
+		summit,mains-current-limit-microamp = <1500000>;
+		summit,chip-temperature-threshold-celsius = <110>;
+	};
 
 	fuel-gauge@55 {
 		compatible = "ti,bq27541";
 		reg = <0x55>;
+		monitored-battery = <&battery>;
 	};
 };
 
@@ -165,6 +353,15 @@
 	};
 };
 
+/*
+ * Modem DSP. APQ8009 has no cellular modem, but its MPSS firmware carries the
+ * GNSS (GPS/GLONASS) engine. Firmware (mba.mbn, modem.mdt/.bNN) comes from
+ * the stock "modem" partition; needs rmtfs, pd-mapper and tqftpserv.
+ */
+&mpss {
+	status = "okay";
+};
+
 &pm8916_mpps {
 	pwm_out: mpp4-state {
 		pins = "mpp4";
@@ -193,6 +390,10 @@
 
 &pm8916_l6 {
 	regulator-always-on; /* I2C pull-ups, touch/sensor I/O */
+};
+
+&pm8916_l9 {
+	regulator-always-on; /* RPR-0521 light sensor vdd (driver has no supply handling) */
 };
 
 &sdhc_1 {
@@ -237,11 +438,53 @@
 		bias-disable;
 	};
 
+	als_irq_default: als-irq-default-state {
+		pins = "gpio94";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	charger_irq_default: charger-irq-default-state {
+		pins = "gpio58";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
 	gpio_keys_default: gpio-keys-default-state {
 		pins = "gpio90";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
+	};
+
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio26";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_rear_reset_default: cam-rear-reset-default-state {
+		pins = "gpio35";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_dvdd_en_default: cam-dvdd-en-default-state {
+		pins = "gpio83";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_dovdd_en_default: cam-dovdd-en-default-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
 	};
 
 	sdc2_cd_default: sdc2-cd-default-state {

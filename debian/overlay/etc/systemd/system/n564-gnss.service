@@ -1,0 +1,14 @@
+[Unit]
+Description=GNSS from the Qualcomm modem (QMI LOC over QRTR) -> /run/gnss-nmea
+After=rmtfs.service pd-mapper.service tqftpserv.service
+Wants=rmtfs.service pd-mapper.service tqftpserv.service
+Before=gpsd.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" = running ] && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/bin/python3 /usr/local/bin/n564-gnss --pty /run/gnss-nmea --quiet
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

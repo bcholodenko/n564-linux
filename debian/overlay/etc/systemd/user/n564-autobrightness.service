@@ -1,0 +1,10 @@
+[Unit]
+Description=Automatic screen brightness from the ambient light sensor
+
+[Service]
+ExecStart=/usr/local/bin/n564-autobrightness
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# n564-backlight: on | off | get | set <0-255> | up | down
+B=$(ls -d /sys/class/backlight/* | head -1)
+MAX=$(cat "$B/max_brightness"); CUR=$(cat "$B/brightness")
+SAVE=${XDG_RUNTIME_DIR:-/tmp}/n564-backlight.level
+FLAG=${XDG_RUNTIME_DIR:-/tmp}/n564-backlight.off
+set_level() { v=$1; [ "$v" -lt 0 ] && v=0; [ "$v" -gt "$MAX" ] && v=$MAX; echo "$v" > "$B/brightness"; }
+case "$1" in
+  off)  [ -e "$FLAG" ] || echo "$CUR" > "$SAVE"; touch "$FLAG"; set_level 0 ;;
+  on)   rm -f "$FLAG"; set_level "$(cat "$SAVE" 2>/dev/null || echo $((MAX*3/4)))" ;;
+  get)  echo "$CUR/$MAX" ;;
+  set)  rm -f "$FLAG"; set_level "$2"; echo "$2" > "$SAVE" ;;
+  up)   rm -f "$FLAG"; set_level $((CUR + MAX/10)); cat "$B/brightness" > "$SAVE" ;;
+  down) rm -f "$FLAG"; set_level $((CUR - MAX/10 < 8 ? 8 : CUR - MAX/10)); cat "$B/brightness" > "$SAVE" ;;
+  *) echo "usage: $0 on|off|get|set N|up|down" >&2; exit 1 ;;
+esac

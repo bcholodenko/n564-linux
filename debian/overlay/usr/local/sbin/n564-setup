@@ -1,0 +1,179 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# n564-setup: one-shot post-install setup for Debian 13 on the MiTAC N564.
+# Run as root once the tablet has internet (USB Internet Sharing or Wi-Fi):
+#   sudo n564-setup                    # everything, touch-friendly sway desktop
+#   sudo n564-setup wifi SSID PASS     # just configure Wi-Fi
+set -e
+U=${N564_USER:-debian}
+H=$(getent passwd "$U" | cut -d: -f6)
+
+wifi() {
+	wpa_passphrase "$1" "$2" > /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+	chmod 600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+	systemctl enable --now wpa_supplicant@wlan0
+}
+
+if [ "$1" = wifi ]; then wifi "$2" "$3"; exit 0; fi
+
+echo "== clock (apt needs a sane date)"
+if [ "$(date +%Y)" -lt 2025 ]; then
+	echo "System clock is $(date). Set it first: date -u -s 'YYYY-MM-DD HH:MM:SS'" >&2
+	exit 1
+fi
+
+echo "== grow root filesystem (before apt, the image is only 2 GB)"
+resize2fs "$(findmnt -no SOURCE /)" || true
+echo "== packages"
+apt-get update
+apt-get -y --fix-broken install || true
+apt-get install -y kmod e2fsprogs openssh-server wpasupplicant iw \
+	systemd-timesyncd util-linux-extra python3-minimal \
+	sway swayidle foot wvkbd fonts-dejavu-core mesa-utils-bin \
+	rmtfs protection-domain-mapper tqftpserv qrtr-tools gpsd gpsd-clients
+
+echo "== locale (Macs send en_US.UTF-8 over SSH/screen)"
+apt-get install -y locales
+sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen
+
+echo "== compressed swap in RAM (zram, needs boot v6+) and a capped journal"
+apt-get install -y systemd-zram-generator
+cat > /etc/systemd/zram-generator.conf <<'ZRAM'
+[zram0]
+zram-size = ram
+compression-algorithm = zstd
+swap-priority = 100
+ZRAM
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=50M\n' > /etc/systemd/journald.conf.d/n564.conf
+
+echo "== filesystem"
+hwclock -w || true
+
+echo "== GPU and modem firmware from the stock partitions"
+M=$(mktemp -d)
+mkdir -p /lib/firmware/qcom
+if mount -o ro /dev/disk/by-partlabel/system "$M" 2>/dev/null || mount -o ro /dev/mmcblk0p21 "$M"; then
+	cp -v "$M"/etc/firmware/a300_pm4.fw "$M"/etc/firmware/a300_pfp.fw /lib/firmware/qcom/ || true
+	umount "$M"
+fi
+if mount -o ro /dev/disk/by-partlabel/modem "$M" 2>/dev/null || mount -o ro /dev/mmcblk0p1 "$M"; then
+	cp -v "$M"/image/mba.mbn "$M"/image/modem.* /lib/firmware/ || true
+	umount "$M"
+fi
+rmdir "$M"
+
+echo "== GPS"
+printf 'DEVICES="/run/gnss-nmea"\nGPSD_OPTIONS="-n"\n' > /etc/default/gpsd
+systemctl daemon-reload
+systemctl enable rmtfs pd-mapper tqftpserv n564-gnss gpsd.socket gpsd
+
+echo "== user groups"
+for g in sudo video input audio render plugdev netdev dialout; do
+	getent group $g >/dev/null && usermod -aG $g "$U" || true
+done
+
+echo "== keep GTK4 apps off the GPU (they hang the Adreno 304)"
+grep -q '^GSK_RENDERER=' /etc/environment 2>/dev/null || \
+	printf 'GSK_RENDERER=cairo\nGDK_DISABLE=gl,vulkan\n' >> /etc/environment
+
+echo "== touchscreen desktop: sway + waybar buttons + wofi launcher + wvkbd, autologin on tty1"
+for p in waybar wofi; do apt-get install -y --no-install-recommends "$p" || true; done
+# undo an earlier Sxmo or Phosh attempt
+systemctl disable sxmo.service greetd.service 2>/dev/null || true
+rm -rf /etc/systemd/system/sxmo.service.d
+install -d -o "$U" -g "$U" "$H/.config" "$H/.config/sway" "$H/.config/waybar" "$H/.config/wofi"
+if [ -e "$H/.config/sway/config" ] && ! grep -q waybar "$H/.config/sway/config"; then
+	mv "$H/.config/sway/config" "$H/.config/sway/config.old"
+fi
+[ -e "$H/.config/sway/config" ] || cat > "$H/.config/sway/config" <<'SWAY'
+# MiTAC N564 touchscreen session
+output * transform 90
+output * bg #1e2430 solid_color
+font pango:DejaVu Sans 14
+default_border normal 2
+titlebar_padding 14 10
+# every app gets the full screen; tap the tabs at the top to switch
+workspace_layout tabbed
+focus_follows_mouse no
+seat * hide_cursor 2000
+bar {
+	swaybar_command waybar
+}
+exec wvkbd-mobintl -L 200
+exec foot
+# volume-up toggles the on-screen keyboard, volume-down opens the app launcher
+bindsym XF86AudioRaiseVolume exec pkill -RTMIN wvkbd-mobintl
+bindsym XF86AudioLowerVolume exec pkill wofi || wofi --show drun
+# blank after 2 minutes idle; a touch wakes it
+exec swayidle -w timeout 120 'n564-backlight off' resume 'n564-backlight on'
+SWAY
+# terminal tabs show user@host: folder instead of just "foot"
+grep -q 'n564 foot title' "$H/.bashrc" 2>/dev/null || cat >> "$H/.bashrc" <<'RC'
+# n564 foot title
+case "$TERM" in foot*) PS1="\[\e]0;\u@\h: \w\a\]$PS1";; esac
+RC
+chown "$U:$U" "$H/.bashrc"
+[ -e "$H/.config/waybar/config" ] || cat > "$H/.config/waybar/config" <<'BAR'
+{
+	"layer": "top",
+	"position": "top",
+	"height": 46,
+	"modules-left": ["custom/apps", "custom/keys", "sway/workspaces"],
+	"modules-center": ["clock"],
+	"modules-right": ["network", "battery", "custom/close"],
+	"custom/apps": { "format": "Apps", "on-click": "pkill wofi || wofi --show drun", "tooltip": false },
+	"custom/keys": { "format": "Keyboard", "on-click": "pkill -RTMIN wvkbd-mobintl", "tooltip": false },
+	"custom/close": { "format": "Close", "on-click": "swaymsg kill", "tooltip": false },
+	"clock": { "format": "{:%a %d %b  %H:%M}", "tooltip": false },
+	"battery": { "format": "{capacity}%", "format-charging": "{capacity}% +", "tooltip": false },
+	"network": { "interface": "wlan0", "format-wifi": "{essid}", "format-disconnected": "no Wi-Fi", "tooltip": false }
+}
+BAR
+[ -e "$H/.config/waybar/style.css" ] || cat > "$H/.config/waybar/style.css" <<'CSS'
+* { font-family: "DejaVu Sans"; font-size: 18px; min-height: 0; border: none; border-radius: 0; }
+window#waybar { background: #1e2430; color: #e6e6e6; }
+#custom-apps, #custom-keys, #custom-close, #workspaces button {
+	padding: 0 16px; margin: 5px 3px; background: #313a4d; color: #e6e6e6; border-radius: 6px;
+}
+#workspaces button.focused { background: #4a6fa5; }
+#custom-close { background: #8a3434; }
+#clock, #battery, #network { padding: 0 12px; }
+CSS
+[ -e "$H/.config/wofi/config" ] || cat > "$H/.config/wofi/config" <<'WOFI'
+width=90%
+height=80%
+prompt=Search apps
+insensitive=true
+allow_images=true
+image_size=40
+term=foot
+WOFI
+[ -e "$H/.config/wofi/style.css" ] || cat > "$H/.config/wofi/style.css" <<'WCSS'
+* { font-family: "DejaVu Sans"; font-size: 20px; }
+window { background-color: #1e2430; color: #e6e6e6; border: 2px solid #4a6fa5; }
+#input { margin: 10px; padding: 10px; }
+#entry { padding: 14px; }
+#entry:selected { background-color: #4a6fa5; }
+WCSS
+chown "$U:$U" "$H/.config/sway/config"
+mkdir -p /etc/systemd/system/getty@tty1.service.d
+printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin %s --noclear %%I $TERM\n' "$U" \
+	> /etc/systemd/system/getty@tty1.service.d/autologin.conf
+grep -q 'exec sway' "$H/.bash_profile" 2>/dev/null || cat >> "$H/.bash_profile" <<'EOF'
+if [ "$(tty)" = /dev/tty1 ]; then
+  # CPU drawing: the GPU path leaves artifacts on some units (n564-renderer gpu to try it)
+  export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+  exec sway > /tmp/sway.log 2>&1
+fi
+EOF
+chown "$U:$U" "$H/.bash_profile"
+mkdir -p "$H/.config/systemd/user/default.target.wants"
+ln -sf /etc/systemd/user/n564-autobrightness.service "$H/.config/systemd/user/default.target.wants/"
+chown -R "$U:$U" "$H/.config"
+echo
+echo "Done. Next:"
+echo "  - change passwords:   passwd $U; passwd root"
+echo "  - Wi-Fi:              sudo n564-setup wifi 'SSID' 'password'"
+echo "  - then:               sudo reboot"

@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Follow the RPR-0521 ambient light sensor. Pauses while the screen is blanked.
+# Tunables: MIN (darkest level), MAX_RAW (sensor value treated as full sunlight)
+MIN=${MIN:-12}; MAX_RAW=${MAX_RAW:-4000}
+B=$(ls -d /sys/class/backlight/* | head -1); BMAX=$(cat "$B/max_brightness")
+FLAG=${XDG_RUNTIME_DIR:-/tmp}/n564-backlight.off
+MANUAL=${XDG_RUNTIME_DIR:-/tmp}/n564-backlight.manual   # set by Navigator's slider
+dev=""; for d in /sys/bus/iio/devices/iio:device*; do
+  case "$(cat "$d/name" 2>/dev/null)" in [Rr][Pp][Rr]0521) dev=$d;; esac; done
+[ -n "$dev" ] || { echo "rpr0521 light sensor not found" >&2; exit 1; }
+cur=$(cat "$B/brightness")
+while :; do
+  if [ ! -e "$FLAG" ] && [ ! -e "$MANUAL" ]; then
+    raw=$(cat "$dev/in_intensity_both_raw" 2>/dev/null || echo 0)
+    [ "$raw" -gt "$MAX_RAW" ] && raw=$MAX_RAW
+    # square-root curve: responsive in dim light, flattens in bright light
+    target=$(awk -v r="$raw" -v m="$MAX_RAW" -v lo="$MIN" -v hi="$BMAX" 'BEGIN{printf "%d", lo + (hi-lo)*sqrt(r/m)}')
+    # move a quarter of the way each step for smooth changes
+    cur=$(( cur + (target - cur) / 4 ))
+    echo "$cur" > "$B/brightness"
+  else
+    cur=$(cat "$B/brightness")
+  fi
+  sleep 2
+done

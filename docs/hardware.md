@@ -43,3 +43,57 @@ p1 modem, p2 sbl1, p3 sbl1bak, p4 aboot, p5 abootbak, p6 rpm, p7 rpmbak, p8 tz, 
 - `fastboot boot <img>` runs a kernel from RAM without flashing
 - The test initramfs (`test-initramfs/init`) shows a status page on screen and exposes a USB serial shell (ACM) + network (NCM, 172.16.42.1)
 - From Debian, `systemctl reboot --reboot-argument=bootloader` reaches fastboot
+
+## Rear camera (working: photos via libcamera, ~10 fps through the software ISP)
+
+- Sensor: OmniVision OV8856 (`ovti,ov8856`) on blsp_i2c3 at 0x36 (8-bit 0x6c), 2 data lanes,
+  720 Mbit/s per lane, MCLK 19.2 MHz from GCC_CAMSS_MCLK0 (gpio26), reset gpio35,
+  DVDD enable gpio83 (from L2), DOVDD enable gpio91 (from L6), AVDD L10 2.8 V
+- Focus: Dongwoon DW9714 at 0x0c, VCC L10. Flash LTC3218 at 0x60 (no driver)
+- CSI: CSIPHY0 (v3.1, same programming as MSM8916 v3.0 / mainline 2ph-1-0), lanes 0 and 2,
+  clock lane 1 (stock lane mask 0x7, lane assign 0x4320); CSID 3.1 (= mainline csid-4-1);
+  ISPIF same as MSM8916
+- VFE 3.2 at 0x1b10000 + VBIF 0x1b40000: new `camss-vfe-3-2.c` backend, RDI (raw dump)
+  paths only. IRQ 52, CSID 49/50, ISPIF 51, CSIPHY 78
+- IOMMU: apps SMMU context 3 (`qcom,msm-iommu-v1-ns`, IRQ 104). `-sec` makes TZ reset
+  the SoC immediately. SMMU local regs at 0x1ef0000 accepted
+- The AXI halt command (0x1d8) occasionally cold-resets the SoC at stream stop
+  (~1 in 5). The backend no longer issues it; write masters are already off at a
+  frame boundary and the source is stopped. 20/20 clean stops after the change
+- Test: `tools/n564-camtest` (media-ctl + v4l2-ctl, 1640x1232 SGRBG10 at 30 fps)
+- Raw frames arrive rotated 180 degrees relative to the landscape UI. The DT says
+  `rotation = <180>` and `orientation = <1>` (back); the ov8856 driver now exposes
+  them (`v4l2_ctrl_new_fwnode_properties`), so libcamera flips the sensor (H+V)
+  and images come out upright. GRBG, black level 64
+- VFE 3.2 has no per write master frame drop, so when userspace holds every
+  buffer the write master must still have somewhere to write. The gen1 code
+  (`no_framedrop`) points empty ping/pong slots at a scratch buffer and
+  discards those frames; without it streaming stalled after the first 4 frames
+- ov8856 upstream bug: TRY formats, G_FMT and open() reset the Bayer order to
+  the mode default, so libcamera's choice (BGGR) never stuck and STREAMON
+  failed with EPIPE. Fixed: only an ACTIVE set_fmt changes it
+- libcamera: the simple pipeline handler supports `qcom-camss` with the software
+  ISP (CPU debayer, AE, AWB). It needs DMA-BUF heaps (`CONFIG_DMABUF_HEAPS_SYSTEM`,
+  `CONFIG_UDMABUF`, build #14) readable by the video group (udev rule from
+  `n564-camera-setup`). libcamera has no OV8856 sensor helper, so its AE works
+  in raw gain codes (128 = 1x)
+- Photo tool: `n564-photo` (GStreamer `libcamerasrc` -> appsink -> JPEG in
+  ~/Pictures); `--preview` for a slow live view. Focus stays at the lens rest
+  position (no autofocus in the software ISP)
+
+## GPS
+
+- The GNSS engine runs in the modem firmware (APQ8009: no cellular stack) and
+  is reached over QRTR with QMI LOC (`n564-gnss` → NMEA pty → gpsd)
+- **The modem needs memshare** for GPS: its engine requests 2 MiB from Linux
+  (stock DT: `qcom,memshare` client "modem", `peripheral-size = 0x200000`).
+  Without the `memshare` node + `gps_mem` region the engine accepts sessions
+  but never turns on: position reports stay IN_PROGRESS, fail with
+  GENERAL_FAILURE every ~10 s, and no satellite info is ever reported. Driver:
+  `qcom_memshare` (msm8916-mainline fork), added to the board DT in boot v13
+- Engine lock NONE and STANDALONE mode out of the box; modem EFS
+  (modemst1/2, fsg, fsc) is served by `rmtfs -r -P -s`; `pd-mapper` failing is
+  harmless here. `tools/n564-gnss-diag` prints lock/mode/NMEA settings and live
+  engine, satellite and fix indications. It needs gpsd and n564-gnss stopped; afterwards
+  start **`gpsd.socket`** as well as `n564-gnss gpsd`, or gpsd clients get
+  "connection refused" on port 2947 until the next reboot

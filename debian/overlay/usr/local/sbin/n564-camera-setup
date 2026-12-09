@@ -1,0 +1,47 @@
+#!/bin/sh
+# n564-camera-setup: install libcamera + the photo tool's dependencies and let
+# the "video" group use the DMA-BUF heaps that libcamera's software ISP needs.
+# Needs kernel build #14 or later (boot v12 + modules v9).
+set -e
+[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+
+echo "== packages"
+apt-get update
+apt-get install -y --no-install-recommends \
+	libcamera-tools libcamera-ipa gstreamer1.0-libcamera \
+	gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+	gstreamer1.0-tools python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
+	python3-numpy python3-pil swayimg
+
+echo "== DMA-BUF heap permissions"
+cat > /etc/udev/rules.d/70-n564-camera.rules <<'EOF'
+# libcamera's software ISP allocates frame buffers from these
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"
+KERNEL=="udmabuf", GROUP="video", MODE="0660"
+EOF
+udevadm control --reload
+udevadm trigger --subsystem-match=dma_heap || true
+udevadm trigger --sysname-match=udmabuf || true
+
+if [ ! -e /dev/dma_heap/system ]; then
+	echo "WARNING: /dev/dma_heap/system is missing: this kernel is too old."
+	echo "         Flash n564-debian-boot-v12.img and install n564-modules-v9."
+fi
+
+echo "== app menu entry"
+mkdir -p /usr/local/share/applications
+cat > /usr/local/share/applications/n564-photo.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Take Photo
+Comment=Rear camera snapshot (saved in ~/Pictures)
+Exec=n564-photo --view
+Icon=camera-photo
+Terminal=false
+Categories=Graphics;Photography;
+EOF
+
+U=$(getent passwd 1000 | cut -d: -f1)
+[ -n "$U" ] && usermod -aG video "$U" || true
+
+echo "== done. Try:  cam -l   then   n564-photo"

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Camera stage 2 test: capture raw frames from the rear OV8856 through
+# CSIPHY0 -> CSID0 -> ISPIF -> VFE RDI0, then check the data right away.
+#   sudo sh n564-camtest            # 1640x1232, 4 frames
+#   sudo sh n564-camtest full       # 3280x2464
+set -u
+W=1640; H=1232
+[ "${1:-}" = full ] && { W=3280; H=2464; }
+FMT=SGRBG10_1X10
+OUT=/var/tmp/n564-cam        # on disk, so it survives a crash
+FRAME=$(( (W * 10 / 8 + 7) / 8 * 8 * H ))
+
+command -v media-ctl >/dev/null || apt-get install -y v4l-utils
+sync
+
+# camss debug output (IRQ status, buffer addresses) goes to the kernel log,
+# which is also kept in RAM across a crash (see /sys/fs/pstore after reboot)
+echo 'module qcom_camss +p' > /sys/kernel/debug/dynamic_debug/control 2>/dev/null
+
+M=$(for m in /dev/media*; do media-ctl -d "$m" -p 2>/dev/null | grep -q msm_vfe0 && echo "$m"; done | head -1)
+if [ -z "$M" ]; then
+	echo "!! camss media device not found (driver did not probe)"
+	dmesg | grep -i -E "camss|iommu" | tail -20
+	exit 1
+fi
+SENSOR=$(media-ctl -d "$M" -p | sed -n 's/.*entity [0-9]*: \(ov8856 [^ ]*\).*/\1/p' | head -1)
+echo "== media device $M, sensor '$SENSOR'"
+
+media-ctl -d "$M" -r
+media-ctl -d "$M" -l "\"msm_csiphy0\":1->\"msm_csid0\":0[1]"
+media-ctl -d "$M" -l "\"msm_csid0\":1->\"msm_ispif0\":0[1]"
+media-ctl -d "$M" -l "\"msm_ispif0\":1->\"msm_vfe0_rdi0\":0[1]"
+for e in "$SENSOR" msm_csiphy0 msm_csid0 msm_ispif0 msm_vfe0_rdi0; do
+	media-ctl -d "$M" -V "\"$e\":0[fmt:$FMT/${W}x${H} field:none]"
+done
+
+V=$(media-ctl -d "$M" -e msm_vfe0_video0)
+mkdir -p $OUT
+rm -f $OUT/frames.raw
+echo "== capturing 4 frames from $V"
+v4l2-ctl -d "$V" --set-fmt-video=width=$W,height=$H,pixelformat=pgAA \
+	--stream-mmap --stream-count=4 --stream-to=$OUT/frames.raw 2>&1 | tail -5
+sync
+ls -l $OUT/frames.raw
+
+echo "== is there real image data? (last frame)"
+dd if=$OUT/frames.raw of=$OUT/last.raw bs=$FRAME skip=3 count=1 2>/dev/null
+sync
+if cmp -s -n $FRAME $OUT/last.raw /dev/zero; then
+	echo "ALL ZEROS - the frame never reached this buffer"
+else
+	echo "data present; sample from the middle of the frame:"
+	od -An -tx1 -j $((FRAME / 2)) -N 48 $OUT/last.raw
+fi
+
+echo "== camss kernel messages"
+dmesg | grep -i -E "camss|vfe|csid|csiphy|ispif|ov8856|iommu|fault" | grep -v "dependency cycle" | tail -25
+echo 'module qcom_camss -p' > /sys/kernel/debug/dynamic_debug/control 2>/dev/null
+echo "== done"

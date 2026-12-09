@@ -1,0 +1,193 @@
+#!/usr/bin/python3
+"""n564-photo: take a photo with the N564's rear camera.
+
+Uses libcamera (simple pipeline + software ISP, which does the debayering,
+auto exposure and auto white balance on the CPU) through GStreamer.
+
+  n564-photo                 save ~/Pictures/IMG_<date>_<time>.jpg
+  n564-photo -o photo.jpg    save to a given file (.jpg or .png)
+  n564-photo --frames 90     let auto exposure run longer before saving
+  n564-photo --no-fix        skip the colour/level correction
+  n564-photo --preview       live view on screen (slow: CPU only)
+  n564-photo --view          open the photo in swayimg afterwards
+"""
+import argparse
+import datetime
+import os
+import subprocess
+import sys
+import time
+
+# The sensor mode is 1640x1232; libcamera's software ISP trims the width to
+# 1632. Asking for exactly that keeps the whole picture (a looser request
+# lets GStreamer pick a cropped 1600x1200).
+WIDTH, HEIGHT = 1632, 1232
+SIZE_CAPS = "width=%d,height=%d" % (WIDTH, HEIGHT)
+
+PACKAGES = ("libcamera-tools libcamera-ipa gstreamer1.0-libcamera "
+            "gstreamer1.0-plugins-base gstreamer1.0-plugins-good "
+            "gstreamer1.0-plugins-bad python3-gi gir1.2-gstreamer-1.0 "
+            "gir1.2-gst-plugins-base-1.0 python3-numpy python3-pil swayimg")
+
+
+def die(msg):
+    print("n564-photo: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+try:
+    import gi
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import Gst, GstVideo
+    import numpy as np
+    from PIL import Image
+except (ImportError, ValueError) as e:
+    die("missing packages (%s). Run: sudo n564-camera-setup\n"
+        "  or: sudo apt install %s" % (e, PACKAGES))
+
+
+def preview():
+    # waylandsink uses shared memory, so it works with the pixman renderer
+    cmd = ["gst-launch-1.0", "libcamerasrc", "!",
+           "video/x-raw," + SIZE_CAPS, "!",
+           "queue", "max-size-buffers=1", "leaky=downstream", "!",
+           "videoconvert", "!", "videoscale", "!",
+           "video/x-raw,width=800,height=600", "!",
+           "waylandsink", "fullscreen=true", "sync=false"]
+    print("Live view. Close it with the Close button or Ctrl+C.")
+    os.execvpe(cmd[0], cmd, wayland_env())
+
+
+def to_rgb(sample):
+    caps = sample.get_caps()
+    info = GstVideo.VideoInfo.new_from_caps(caps)
+    fmt = info.finfo.name
+    buf = sample.get_buffer()
+    ok, m = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        die("could not map the frame")
+    try:
+        stride = info.stride[0]
+        data = np.frombuffer(m.data, dtype=np.uint8)
+        bpp = 3 if fmt in ("RGB", "BGR") else 4
+        rows = data[:stride * info.height].reshape(info.height, stride)
+        px = rows[:, :info.width * bpp].reshape(info.height, info.width, bpp)
+        order = {
+            "RGB": (0, 1, 2), "BGR": (2, 1, 0),
+            "RGBx": (0, 1, 2), "RGBA": (0, 1, 2),
+            "BGRx": (2, 1, 0), "BGRA": (2, 1, 0),
+            "xRGB": (1, 2, 3), "ARGB": (1, 2, 3),
+            "xBGR": (3, 2, 1), "ABGR": (3, 2, 1),
+        }.get(fmt)
+        if order is None:
+            die("unexpected pixel format " + fmt)
+        return np.ascontiguousarray(px[:, :, order])
+    finally:
+        buf.unmap(m)
+
+
+def enhance(img):
+    """Per-channel auto levels.
+
+    libcamera has no tuning for this sensor, so its output has a green cast
+    and each colour channel keeps its own dark offset (green shadows).
+    Stretching each channel between its own 1st and 99.5th percentile removes
+    both the offset and the cast, then a mild gamma lifts the mid-tones.
+    """
+    f = img.astype(np.float32)
+    s = f[::4, ::4].reshape(-1, 3)
+    lo = np.percentile(s, 1.0, axis=0)
+    hi = np.percentile(s, 99.5, axis=0)
+    f = (f - lo) / np.maximum(hi - lo, 1)
+    f = np.clip(f, 0, 1) ** 0.85
+    return (f * 255 + 0.5).astype(np.uint8)
+
+
+def wayland_env():
+    env = dict(os.environ)
+    if not env.get("WAYLAND_DISPLAY"):
+        # e.g. run over SSH: show it on the tablet's own sway session
+        rt = env.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+        for name in ("wayland-1", "wayland-0"):
+            if os.path.exists(os.path.join(rt, name)):
+                env["XDG_RUNTIME_DIR"] = rt
+                env["WAYLAND_DISPLAY"] = name
+                break
+    return env
+
+
+def capture(frames, timeout):
+    print("starting GStreamer (the first run builds a plugin cache and can "
+          "take a few minutes)...", flush=True)
+    Gst.init(None)
+    print("opening the camera...", flush=True)
+    pipe = Gst.parse_launch(
+        "libcamerasrc name=src ! "
+        "video/x-raw," + SIZE_CAPS + ","
+        "format={ BGR, RGB, BGRx, RGBx, xRGB, xBGR, BGRA, RGBA, ARGB, ABGR } ! "
+        "appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false")
+    sink = pipe.get_by_name("sink")
+    if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+        die("could not start the camera (is another program using it?)")
+    bus = pipe.get_bus()
+    got, last, t0, first = 0, None, time.monotonic(), None
+    try:
+        while got < frames and time.monotonic() - t0 < timeout:
+            msg = bus.pop_filtered(Gst.MessageType.ERROR)
+            if msg:
+                err, dbg = msg.parse_error()
+                die("camera error: %s\n%s" % (err.message, dbg or ""))
+            s = sink.emit("try-pull-sample", 500 * Gst.MSECOND)
+            if s is None:
+                continue
+            if first is None:
+                first = time.monotonic()
+                print("first frame after %.1f s; letting exposure settle..."
+                      % (first - t0), flush=True)
+            last, got = s, got + 1
+    finally:
+        img = to_rgb(last) if last is not None else None
+        pipe.set_state(Gst.State.NULL)
+    if img is None:
+        die("no frames within %d s. Check: cam -l   and   dmesg | grep camss"
+            % timeout)
+    if got > 1:
+        fps = (got - 1) / max(time.monotonic() - first, 0.001)
+        print("%d frames, about %.1f fps through the software ISP" % (got, fps))
+    return img
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Take a photo with the rear camera")
+    ap.add_argument("-o", "--output")
+    ap.add_argument("--frames", type=int, default=45,
+                    help="frames to run before saving (auto exposure)")
+    ap.add_argument("--timeout", type=int, default=40)
+    ap.add_argument("--preview", action="store_true")
+    ap.add_argument("--view", action="store_true")
+    ap.add_argument("--no-fix", action="store_true",
+                    help="save libcamera's colours as they are")
+    a = ap.parse_args()
+
+    if a.preview:
+        preview()
+
+    out = a.output
+    if not out:
+        d = os.path.expanduser("~/Pictures")
+        os.makedirs(d, exist_ok=True)
+        out = os.path.join(d, datetime.datetime.now().strftime(
+            "IMG_%Y%m%d_%H%M%S.jpg"))
+
+    img = capture(a.frames, a.timeout)
+    if not a.no_fix:
+        img = enhance(img)
+    Image.fromarray(img, "RGB").save(out, quality=92)
+    print("saved " + out)
+    if a.view:
+        subprocess.Popen(["swayimg", out], env=wayland_env())
+
+
+if __name__ == "__main__":
+    main()
