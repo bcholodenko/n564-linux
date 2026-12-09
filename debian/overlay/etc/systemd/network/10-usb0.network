@@ -1,0 +1,11 @@
+[Match]
+Name=usb0
+
+[Network]
+# Fixed address for direct access; DHCP picks up macOS Internet Sharing
+Address=172.16.42.1/24
+DHCP=ipv4
+IPv6AcceptRA=yes
+
+[DHCPv4]
+RouteMetric=200

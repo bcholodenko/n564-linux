@@ -1,0 +1,13 @@
+[Unit]
+Description=USB gadget (serial console + network)
+DefaultDependencies=no
+After=sys-kernel-config.mount
+Before=serial-getty@ttyGS0.service systemd-networkd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/n564-usb-gadget
+
+[Install]
+WantedBy=sysinit.target

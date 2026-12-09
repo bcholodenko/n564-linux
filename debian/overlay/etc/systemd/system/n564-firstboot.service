@@ -1,0 +1,12 @@
+[Unit]
+Description=N564 first boot setup (grow rootfs, Wi-Fi firmware)
+After=local-fs.target
+Before=systemd-networkd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/n564-firstboot
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,76 @@
+#!/bin/busybox sh
+# N564 bring-up test initramfs: on-screen status + USB serial/network shell
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts
+mount -t configfs none /sys/kernel/config 2>/dev/null
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+clear > /dev/tty0
+echo "=== MiTAC N564 mainline test: $(uname -r) ===" > /dev/tty0
+
+# --- USB gadget: ACM serial console + NCM network ---
+G=/sys/kernel/config/usb_gadget/g1
+mkdir -p $G && cd $G
+echo 0x18d1 > idVendor; echo 0xd001 > idProduct
+mkdir -p strings/0x409; echo "N564 mainline" > strings/0x409/product; echo MiTAC > strings/0x409/manufacturer
+mkdir -p configs/c.1/strings/0x409; echo "acm+ncm" > configs/c.1/strings/0x409/configuration
+mkdir -p functions/acm.usb0 functions/ncm.usb0
+ln -s functions/acm.usb0 configs/c.1/; ln -s functions/ncm.usb0 configs/c.1/
+UDC=$(ls /sys/class/udc | head -1); echo "$UDC" > UDC; cd /
+ip link set lo up; ip addr add 172.16.42.1/24 dev usb0 2>/dev/null; ip link set usb0 up 2>/dev/null
+telnetd -l /bin/sh -p 23 2>/dev/null
+(while true; do getty -n -l /bin/sh 115200 ttyGS0 2>/dev/null || sleep 1; done) &
+
+# --- touch power/reset polarity experiment (holds GPIOs, binds driver) ---
+
+# --- touch event counter ---
+TS=""
+for d in /sys/class/input/event*; do n=$(cat $d/device/name 2>/dev/null); case "$n" in *ilitek*|*ILITEK*|*Ilitek*|*ouch*|*MStar*|*msg2*) TS=/dev/input/$(basename $d);; esac; done
+: > /tmp/touches
+[ -n "$TS" ] && (while true; do dd if=$TS bs=16 count=1 2>/dev/null >/dev/null && echo >> /tmp/touches; done) &
+: > /tmp/keys
+for d in /sys/class/input/event*; do n=$(cat $d/device/name 2>/dev/null); case "$n" in *pwrkey*|*resin*|*GPIO*) (while true; do dd if=/dev/input/$(basename $d) bs=16 count=1 2>/dev/null >/dev/null && echo "$n" >> /tmp/keys; done) & ;; esac; done
+
+# --- background I2C probe of the addresses we care about ---
+echo "running..." > /tmp/i2c
+(
+  out=""
+  for a in /sys/bus/i2c/devices/i2c-*; do
+    n=${a##*-}; c=$(basename $(readlink -f $a/..))
+    for addr in 0x20 0x26 0x41 0x55 0x57; do
+      t0=$(cut -d' ' -f1 /proc/uptime)
+      if i2cget -f -y $n $addr 0x00 b >/dev/null 2>&1; then r=ACK; else r=nack; fi
+      t1=$(cut -d' ' -f1 /proc/uptime)
+      out="$out $c/$addr:$r($(awk "BEGIN{printf \"%.1f\", $t1-$t0}")s)"
+      echo "$out ..." > /tmp/i2c
+    done
+  done
+  echo "$out done" > /tmp/i2c
+) &
+
+# --- status screen ---
+while true; do
+  if [ -z "$TS" ]; then for d in /sys/class/input/event*; do n=$(cat $d/device/name 2>/dev/null); case "$n" in *ilitek*|*ILITEK*|*Ilitek*|*ouch*|*MStar*|*msg2*) TS=/dev/input/$(basename $d); (while true; do dd if=$TS bs=16 count=1 2>/dev/null >/dev/null && echo >> /tmp/touches; done) & ;; esac; done; fi
+  {
+  printf '\033[H\033[2J'
+  echo "=== MiTAC N564 mainline test: $(uname -r) ==="
+  echo "uptime: $(cut -d' ' -f1 /proc/uptime)s   CPUs: $(grep -c ^processor /proc/cpuinfo)   RAM: $(awk '/MemTotal/{print int($2/1024)" MB"}' /proc/meminfo)"
+  echo
+  echo "USB gadget UDC : ${UDC:-NONE}   state: $(cat /sys/class/udc/*/state 2>/dev/null)"
+  echo "USB net        : 172.16.42.1 (telnet), serial: ttyGS0"
+  echo "eMMC           : $(ls /sys/block | grep mmcblk | tr '\n' ' ')"
+  echo "Touch device   : ${TS:-NOT FOUND}   events: $(wc -l < /tmp/touches)"
+  echo "Keys pressed   : $(wc -l < /tmp/keys)  last: $(tail -1 /tmp/keys)"
+  echo "Vol-up GPIO90  : $(grep -E 'gpio90[^0-9]' /sys/kernel/debug/gpio 2>/dev/null | sed 's/  */ /g')"
+  for b in /sys/class/power_supply/*; do [ -e "$b" ] && echo "Power $(basename $b): $(cat $b/capacity 2>/dev/null)% $(cat $b/status 2>/dev/null) $(cat $b/voltage_now 2>/dev/null)uV"; done
+  echo "Backlight      : $(cat /sys/class/backlight/*/brightness 2>/dev/null)"
+  echo "I2C probe      : $(cat /tmp/i2c)"
+  echo "Touch GPIOs    : $(grep -E 'gpio(12|13|72)[^0-9]' /sys/kernel/debug/gpio 2>/dev/null | sed 's/  */ /g' | tr '\n' ';')"
+  echo
+  echo "Input devices:"; for d in /sys/class/input/input*; do echo "  $(cat $d/name)"; done
+  echo
+  echo "Recent kernel errors:"; dmesg | grep -iE 'error|fail|ilitek|bq27|touch' | tail -12
+  } > /dev/tty0 2>&1
+  sleep 2
+done

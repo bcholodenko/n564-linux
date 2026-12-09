@@ -1,0 +1,602 @@
+diff --git a/arch/arm/boot/dts/qcom/Makefile b/arch/arm/boot/dts/qcom/Makefile
+index 486d6ce00..4f94499fb 100644
+--- a/arch/arm/boot/dts/qcom/Makefile
++++ b/arch/arm/boot/dts/qcom/Makefile
+@@ -36,6 +36,7 @@ dtb-$(CONFIG_ARCH_QCOM) += \
+ 	qcom-msm8909-acer-t01.dtb \
+ 	qcom-msm8909-fareastone-smart506.dtb \
+ 	qcom-msm8909-lenovo-lxf-p5000.dtb \
++	qcom-msm8909-mitac-n564.dtb \
+ 	qcom-msm8909-lenovo-lxf-p5100.dtb \
+ 	qcom-msm8909-nokia-leo.dtb \
+ 	qcom-msm8909-nokia-sparkler.dtb \
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-mitac-n564.dts b/arch/arm/boot/dts/qcom/qcom-msm8909-mitac-n564.dts
+new file mode 100644
+index 000000000..60110a22d
+--- /dev/null
++++ b/arch/arm/boot/dts/qcom/qcom-msm8909-mitac-n564.dts
+@@ -0,0 +1,276 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MiTAC N564 / Mio "chiron" rugged fleet tablet (MioWORK F740 family)
++ * APQ8009 + PM8916, based on the Qualcomm MSM8909-PM8916 QRD SKUT design.
++ *
++ * Bring-up stage 1: framebuffer left running by the bootloader
++ * (simple-framebuffer), eMMC, USB, keys, touch, fuel gauge, Wi-Fi.
++ * The kd070d57 DSI panel driver and the SMB358 charger come later.
++ */
++
++/dts-v1/;
++
++#include "qcom-msm8909-pm8916.dtsi"
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
++
++/ {
++	model = "MiTAC N564 (Mio chiron)";
++	compatible = "mitac,n564", "qcom,apq8009", "qcom,msm8909";
++	chassis-type = "tablet";
++
++	/* Same IDs as the stock appended DTBs, so stock aboot can boot this directly */
++	qcom,msm-id = <245 0 258 0 265 0 275 0>;
++	qcom,pmic-id = <0x1000b 0 0 0>;
++	qcom,board-id = <0x2060b 11>;
++
++	aliases {
++		mmc0 = &sdhc_1; /* eMMC */
++		mmc1 = &sdhc_2; /* SD card */
++	};
++
++	chosen {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/* Panel is natively portrait 600x1024; lk2nd reports DMA_P at 0x83200000 */
++		framebuffer@83200000 {
++			compatible = "simple-framebuffer";
++			reg = <0x83200000 (600 * 1024 * 3)>;
++
++			width = <600>;
++			height = <1024>;
++			stride = <(600 * 3)>;
++			format = "r8g8b8";
++
++			power-domains = <&gcc MDSS_GDSC>;
++
++			clocks = <&gcc GCC_MDSS_AHB_CLK>,
++				 <&gcc GCC_MDSS_AXI_CLK>,
++				 <&gcc GCC_MDSS_VSYNC_CLK>,
++				 <&gcc GCC_MDSS_MDP_CLK>,
++				 <&gcc GCC_MDSS_BYTE0_CLK>,
++				 <&gcc GCC_MDSS_PCLK0_CLK>,
++				 <&gcc GCC_MDSS_ESC0_CLK>;
++		};
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		framebuffer@83200000 {
++			reg = <0x83200000 (600 * 1024 * 3)>;
++			no-map;
++		};
++	};
++
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pm8916_pwm 0 20000>; /* downstream: 50 kHz */
++		enable-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
++
++		brightness-levels = <0 255>;
++		num-interpolated-steps = <255>;
++		default-brightness-level = <200>;
++
++		pinctrl-0 = <&backlight_en_default>;
++		pinctrl-names = "default";
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		pinctrl-0 = <&gpio_keys_default>;
++		pinctrl-names = "default";
++
++		label = "GPIO Buttons";
++
++		button-volume-up {
++			label = "Volume Up";
++			gpios = <&tlmm 90 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_VOLUMEUP>;
++		};
++	};
++
++	/* Touch controller power switch (downstream "touch,en-gpio" / C_TP_EN) */
++	ts_vdd: regulator-ts-vdd {
++		compatible = "regulator-fixed";
++		regulator-name = "ts_vdd";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++
++		gpio = <&tlmm 72 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <10000>;
++
++		pinctrl-0 = <&ts_en_default>;
++		pinctrl-names = "default";
++	};
++};
++
++/* Charger + fuel gauge bus (downstream i2c-4) */
++&blsp_i2c4 {
++	status = "okay";
++
++	/*
++	 * SMB358 charger @0x57 is intentionally left out for the first boot:
++	 * the chip keeps charging with its own defaults.
++	 */
++
++	fuel-gauge@55 {
++		compatible = "ti,bq27541";
++		reg = <0x55>;
++	};
++};
++
++/* Touchscreen bus (downstream i2c-5) */
++&blsp_i2c5 {
++	clock-frequency = <100000>; /* downstream: 100 kHz */
++	status = "okay";
++
++	/*
++	 * Stock Android binds this chip with the ILITEK/MStar "msg2xxx" driver:
++	 * it is an MStar MSG2xxx controller answering at 0x26 (the downstream
++	 * DT's 0x41 is ignored by that driver). 10 slots, 1024x600 landscape.
++	 * Other units may carry a Zinitix ZT7554 @0x20 instead.
++	 */
++	touchscreen@26 {
++		compatible = "mstar,msg28xx"; /* local driver patch: 10-finger 0x5A reports */
++		reg = <0x26>;
++
++		interrupt-parent = <&tlmm>;
++		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
++
++		vdd-supply = <&ts_vdd>;
++		vddio-supply = <&pm8916_l6>;
++
++		/*
++		 * Raw reports are 0..2047 on both axes (the stock driver scaled
++		 * them to 1024x600). Measured in the landscape orientation the
++		 * device is used in: X left->right, Y bottom->top (inverted).
++		 */
++		touchscreen-size-x = <2048>;
++		touchscreen-size-y = <2048>;
++		touchscreen-inverted-y;
++
++		pinctrl-0 = <&touchscreen_default>;
++		pinctrl-names = "default";
++	};
++};
++
++&pm8916_mpps {
++	pwm_out: mpp4-state {
++		pins = "mpp4";
++		function = "digital";
++		power-source = <PM8916_MPP_VPH>;
++		output-low;
++		qcom,dtest = <1>;
++	};
++};
++
++&pm8916_pwm {
++	pinctrl-0 = <&pwm_out>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++&pm8916_resin {
++	linux,code = <KEY_VOLUMEDOWN>;
++	status = "okay";
++};
++
++/* The bootloader leaves the panel powered: keep its rails on for simplefb */
++&pm8916_l17 {
++	regulator-always-on; /* panel vdd */
++};
++
++&pm8916_l6 {
++	regulator-always-on; /* I2C pull-ups, touch/sensor I/O */
++};
++
++&sdhc_1 {
++	status = "okay";
++};
++
++&sdhc_2 {
++	cd-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
++
++	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_default>;
++	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_default>;
++	pinctrl-names = "default", "sleep";
++
++	status = "okay";
++};
++
++&usb {
++	/* VBUS goes to the SMB358, not the PMIC: no VBUS extcon, always peripheral */
++	dr_mode = "peripheral";
++	qcom,vbus-always-active; /* local patch, see ci_hdrc_msm.c */
++	status = "okay";
++};
++
++&usb_hs_phy {
++	/* local patch: force VBUS-valid since VBUS only reaches the SMB358 */
++	qcom,vbus-always-valid;
++};
++
++&wcnss {
++	status = "okay";
++};
++
++&wcnss_iris {
++	compatible = "qcom,wcn3660b";
++};
++
++&tlmm {
++	backlight_en_default: backlight-en-default-state {
++		pins = "gpio82";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	gpio_keys_default: gpio-keys-default-state {
++		pins = "gpio90";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	sdc2_cd_default: sdc2-cd-default-state {
++		pins = "gpio38";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	ts_en_default: ts-en-default-state {
++		pins = "gpio72";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	touchscreen_default: touchscreen-default-state {
++		reset-pins {
++			pins = "gpio12";
++			function = "gpio";
++			drive-strength = <8>;
++			bias-pull-up;
++		};
++
++		touchscreen-pins {
++			pins = "gpio13";
++			function = "gpio";
++			drive-strength = <8>;
++			bias-pull-up;
++		};
++	};
++};
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-pm8916.dtsi b/arch/arm/boot/dts/qcom/qcom-msm8909-pm8916.dtsi
+new file mode 100644
+index 000000000..bf186ae4d
+--- /dev/null
++++ b/arch/arm/boot/dts/qcom/qcom-msm8909-pm8916.dtsi
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Common regulator connections for MSM8909/APQ8009 boards that pair the SoC
++ * with a PM8916 PMIC instead of the usual PM8909 ("MSM8909-PM8916" QRD/MTP).
++ * Supply mapping follows the downstream MSM8909-PM8916 QRD SKUT device tree.
++ */
++
++#include "qcom-msm8909.dtsi"
++#include <arm64/qcom/pm8916.dtsi>
++
++&mpss {
++	pll-supply = <&pm8916_l7>;
++};
++
++&sdhc_1 {
++	vmmc-supply = <&pm8916_l8>;
++	vqmmc-supply = <&pm8916_l5>;
++};
++
++&sdhc_2 {
++	vmmc-supply = <&pm8916_l11>;
++	vqmmc-supply = <&pm8916_l12>;
++};
++
++&usb_hs_phy {
++	v1p8-supply = <&pm8916_l7>;
++	v3p3-supply = <&pm8916_l13>;
++};
++
++&wcnss {
++	vddpx-supply = <&pm8916_l7>;
++};
++
++&wcnss_iris {
++	vddxo-supply = <&pm8916_l7>;
++	vddrfa-supply = <&pm8916_s3>;
++	vddpa-supply = <&pm8916_l9>;
++	vdddig-supply = <&pm8916_l5>;
++};
++
++&rpm_requests {
++	pm8916_rpm_regulators: regulators {
++		compatible = "qcom,rpm-pm8916-regulators";
++		vdd_l1_l2_l3-supply = <&pm8916_s3>;
++		vdd_l4_l5_l6-supply = <&pm8916_s4>;
++		vdd_l7-supply = <&pm8916_s4>;
++
++		/* pm8916_s1 is managed by rpmpd (MSM8909_VDDCX) */
++
++		pm8916_s3: s3 {
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1300000>;
++			regulator-always-on; /* Needed for L1/L2 */
++		};
++
++		pm8916_s4: s4 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <2100000>;
++			regulator-always-on; /* Needed for L5/L7 */
++		};
++
++		l1 {};
++
++		pm8916_l2: l2 {
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-always-on; /* Needed for LPDDR RAM */
++		};
++
++		/* pm8916_l3 is managed by rpmpd (MSM8909_VDDMX) */
++
++		l4 {};
++
++		pm8916_l5: l5 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-always-on; /* Needed for most digital I/O */
++		};
++
++		pm8916_l6: l6 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++		};
++
++		pm8916_l7: l7 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-always-on; /* Needed for CPU PLL */
++		};
++
++		pm8916_l8: l8 {
++			regulator-min-microvolt = <2850000>;
++			regulator-max-microvolt = <2900000>;
++		};
++
++		pm8916_l9: l9 {
++			regulator-min-microvolt = <3300000>;
++			regulator-max-microvolt = <3300000>;
++		};
++
++		pm8916_l10: l10 {
++			regulator-min-microvolt = <2700000>;
++			regulator-max-microvolt = <2800000>;
++		};
++
++		pm8916_l11: l11 {
++			regulator-min-microvolt = <2950000>;
++			regulator-max-microvolt = <2950000>;
++			regulator-allow-set-load;
++			regulator-system-load = <200000>;
++		};
++
++		pm8916_l12: l12 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <2950000>;
++		};
++
++		pm8916_l13: l13 {
++			regulator-min-microvolt = <3075000>;
++			regulator-max-microvolt = <3075000>;
++		};
++
++		pm8916_l14: l14 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3300000>;
++		};
++
++		pm8916_l15: l15 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3300000>;
++		};
++
++		pm8916_l16: l16 {
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3300000>;
++		};
++
++		pm8916_l17: l17 {
++			regulator-min-microvolt = <2850000>;
++			regulator-max-microvolt = <2850000>;
++		};
++
++		pm8916_l18: l18 {
++			regulator-min-microvolt = <2700000>;
++			regulator-max-microvolt = <2700000>;
++		};
++	};
++};
+diff --git a/drivers/input/touchscreen/msg2638.c b/drivers/input/touchscreen/msg2638.c
+index a38af3fee..e24a368ca 100644
+--- a/drivers/input/touchscreen/msg2638.c
++++ b/drivers/input/touchscreen/msg2638.c
+@@ -29,6 +29,7 @@
+ 
+ #define MSG2138_MAX_FINGERS		2
+ #define MSG2638_MAX_FINGERS		5
++#define MSG28XX_MAX_FINGERS		10
+ 
+ #define MAX_BUTTONS			4
+ 
+@@ -61,9 +62,13 @@ struct msg2638_packet {
+ 	u8	pressure;
+ };
+ 
++/*
++ * Report layout: mode, max_fingers * packet, proximity, checksum.
++ * MSG2638 has 5 finger slots (23 bytes), MSG28xx has 10 (43 bytes).
++ */
+ struct msg2638_touch_event {
+ 	u8	mode;
+-	struct	msg2638_packet pkt[MSG2638_MAX_FINGERS];
++	struct	msg2638_packet pkt[MSG28XX_MAX_FINGERS];
+ 	u8	proximity;
+ 	u8	checksum;
+ };
+@@ -186,13 +191,14 @@ static irqreturn_t msg2638_ts_irq_handler(int irq, void *msg2638_handler)
+ 	struct i2c_client *client = msg2638->client;
+ 	struct input_dev *input = msg2638->input_dev;
+ 	struct msg2638_touch_event touch_event;
+-	u32 len = sizeof(touch_event);
++	u32 len = 1 + msg2638->max_fingers * sizeof(struct msg2638_packet) + 2;
++	u8 *buf = (u8 *)&touch_event;
+ 	struct i2c_msg msg[] = {
+ 		{
+ 			.addr	= client->addr,
+ 			.flags	= I2C_M_RD,
+-			.len	= sizeof(touch_event),
+-			.buf	= (u8 *)&touch_event,
++			.len	= len,
++			.buf	= buf,
+ 		},
+ 	};
+ 	struct msg2638_packet *p;
+@@ -211,8 +217,7 @@ static irqreturn_t msg2638_ts_irq_handler(int irq, void *msg2638_handler)
+ 	if (touch_event.mode != MODE_DATA_RAW)
+ 		goto out;
+ 
+-	if (msg2638_checksum((u8 *)&touch_event, len - 1) !=
+-						touch_event.checksum) {
++	if (msg2638_checksum(buf, len - 1) != buf[len - 1]) {
+ 		dev_err(&client->dev, "Failed checksum!\n");
+ 		goto out;
+ 	}
+@@ -484,9 +489,15 @@ static const struct msg_chip_data msg2638_data = {
+ 	.max_fingers = MSG2638_MAX_FINGERS,
+ };
+ 
++static const struct msg_chip_data msg28xx_data = {
++	.irq_handler = msg2638_ts_irq_handler,
++	.max_fingers = MSG28XX_MAX_FINGERS,
++};
++
+ static const struct of_device_id msg2638_of_match[] = {
+ 	{ .compatible = "mstar,msg2138", .data = &msg2138_data },
+ 	{ .compatible = "mstar,msg2638", .data = &msg2638_data },
++	{ .compatible = "mstar,msg28xx", .data = &msg28xx_data },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, msg2638_of_match);
+diff --git a/drivers/phy/qualcomm/phy-qcom-usb-hs.c b/drivers/phy/qualcomm/phy-qcom-usb-hs.c
+index 98a18987f..c217b8421 100644
+--- a/drivers/phy/qualcomm/phy-qcom-usb-hs.c
++++ b/drivers/phy/qualcomm/phy-qcom-usb-hs.c
+@@ -36,6 +36,7 @@ struct qcom_usb_hs_phy {
+ 	struct reset_control *reset;
+ 	struct ulpi_seq *init_seq;
+ 	struct extcon_dev *vbus_edev;
++	bool vbus_always_valid;
+ 	struct notifier_block vbus_notify;
+ };
+ 
+@@ -46,7 +47,7 @@ static int qcom_usb_hs_phy_set_mode(struct phy *phy,
+ 	u8 addr;
+ 	int ret;
+ 
+-	if (!uphy->vbus_edev) {
++	if (!uphy->vbus_edev && !uphy->vbus_always_valid) {
+ 		u8 val = 0;
+ 
+ 		switch (mode) {
+@@ -83,6 +84,9 @@ static int qcom_usb_hs_phy_set_mode(struct phy *phy,
+ 		if (ret)
+ 			return ret;
+ 		ret = ulpi_write(uphy->ulpi, addr, ULPI_MISC_A_VBUSVLDEXTSEL);
++		/* Board has no VBUS sensing path to the PHY: report a session */
++		if (!ret && uphy->vbus_always_valid && addr == ULPI_SET(ULPI_MISC_A))
++			ret = ulpi_write(uphy->ulpi, addr, ULPI_MISC_A_VBUSVLDEXT);
+ 	}
+ 
+ 	return ret;
+@@ -165,6 +169,18 @@ static int qcom_usb_hs_phy_power_on(struct phy *phy)
+ 			goto err_ulpi;
+ 	}
+ 
++	if (uphy->vbus_always_valid) {
++		/* No VBUS path to the PHY on this board: assert session valid */
++		ret = ulpi_write(uphy->ulpi, ULPI_SET(ULPI_PWR_CLK_MNG_REG),
++				 ULPI_PWR_OTG_COMP_DISABLE);
++		if (!ret)
++			ret = ulpi_write(uphy->ulpi, ULPI_SET(ULPI_MISC_A),
++					 ULPI_MISC_A_VBUSVLDEXTSEL |
++					 ULPI_MISC_A_VBUSVLDEXT);
++		if (ret)
++			goto err_ulpi;
++	}
++
+ 	return 0;
+ err_ulpi:
+ 	regulator_disable(uphy->v3p3);
+@@ -257,6 +273,7 @@ static int qcom_usb_hs_phy_probe(struct ulpi *ulpi)
+ 	if (IS_ERR(uphy->phy))
+ 		return PTR_ERR(uphy->phy);
+ 
++	uphy->vbus_always_valid = of_property_read_bool(ulpi->dev.of_node, "qcom,vbus-always-valid");
+ 	uphy->vbus_edev = extcon_get_edev_by_phandle(&ulpi->dev, 0);
+ 	if (IS_ERR(uphy->vbus_edev)) {
+ 		if (PTR_ERR(uphy->vbus_edev) != -ENODEV)
+diff --git a/drivers/usb/chipidea/ci_hdrc_msm.c b/drivers/usb/chipidea/ci_hdrc_msm.c
+index 3ab3daa78..bc59509e7 100644
+--- a/drivers/usb/chipidea/ci_hdrc_msm.c
++++ b/drivers/usb/chipidea/ci_hdrc_msm.c
+@@ -114,7 +114,8 @@ static int ci_hdrc_msm_notify_event(struct ci_hdrc *ci, unsigned event)
+ 			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
+ 					HS_PHY_ULPI_TX_PKT_EN_CLR_FIX, 0);
+ 
+-		if (!IS_ERR(ci->platdata->vbus_extcon.edev) || ci->role_switch) {
++		if (!IS_ERR(ci->platdata->vbus_extcon.edev) || ci->role_switch ||
++		    (ci->platdata->flags & CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS)) {
+ 			hw_write_id_reg(ci, HS_PHY_GENCONFIG_2,
+ 					HS_PHY_SESS_VLD_CTRL_EN,
+ 					HS_PHY_SESS_VLD_CTRL_EN);
+@@ -190,6 +191,10 @@ static int ci_hdrc_msm_probe(struct platform_device *pdev)
+ 	ci->pdata.flags	= CI_HDRC_REGS_SHARED | CI_HDRC_DISABLE_STREAMING |
+ 			  CI_HDRC_OVERRIDE_AHB_BURST |
+ 			  CI_HDRC_OVERRIDE_PHY_CONTROL;
++	/* Boards whose VBUS never reaches the PHY (e.g. routed to an SMB358) */
++	if (of_property_read_bool(pdev->dev.of_node, "qcom,vbus-always-active"))
++		ci->pdata.flags |= CI_HDRC_DUAL_ROLE_NOT_OTG |
++				   CI_HDRC_FORCE_VBUS_ACTIVE_ALWAYS;
+ 	ci->pdata.notify_event = ci_hdrc_msm_notify_event;
+ 
+ 	reset = devm_reset_control_get(&pdev->dev, "core");

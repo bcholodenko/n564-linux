@@ -1,0 +1,38 @@
+#!/bin/sh
+# One-time setup on the MiTAC N564: grow root filesystem, import Wi-Fi firmware
+# from the stock Android partitions (left intact on the eMMC).
+log() { echo "n564-firstboot: $*"; }
+ROOTDEV=$(findmnt -no SOURCE /)
+# filesystem is created at full partition size; grow only if resize2fs exists
+command -v resize2fs >/dev/null && resize2fs "$ROOTDEV"
+
+M=$(mktemp -d)
+mkdir -p /lib/firmware/wlan/prima
+if mount -o ro /dev/disk/by-partlabel/modem "$M" 2>/dev/null || mount -o ro /dev/mmcblk0p1 "$M"; then
+  for f in "$M"/image/wcnss.* "$M"/IMAGE/WCNSS.* "$M"/image/WCNSS.*; do
+    [ -e "$f" ] && cp -v "$f" /lib/firmware/"$(basename "$f" | tr 'A-Z' 'a-z')"
+  done
+  umount "$M"
+fi
+if mount -o ro /dev/disk/by-partlabel/system "$M" 2>/dev/null || mount -o ro /dev/mmcblk0p21 "$M"; then
+  cp -v "$M"/etc/firmware/wlan/prima/* /lib/firmware/wlan/prima/ 2>/dev/null
+  cp -v "$M"/etc/wifi/WCNSS_qcom_cfg.ini /lib/firmware/wlan/prima/ 2>/dev/null
+  umount "$M"
+fi
+if mount -o ro /dev/disk/by-partlabel/persist "$M" 2>/dev/null || mount -o ro /dev/mmcblk0p22 "$M"; then
+  # factory-calibrated NV (with this unit's MAC) overrides the generic one
+  [ -e "$M"/WCNSS_qcom_wlan_nv.bin ] && cp -v "$M"/WCNSS_qcom_wlan_nv.bin /lib/firmware/wlan/prima/
+  umount "$M"
+fi
+rmdir "$M"
+ls -l /lib/firmware /lib/firmware/wlan/prima
+# wcn36xx reads its MAC only from the DT; give wlan0 a stable locally-administered one
+if [ ! -e /etc/systemd/network/10-wlan0.link ]; then
+  MAC=$(printf '02:%s' "$(head -c10 /etc/machine-id | sed 's/../&:/g;s/:$//')")
+  printf '[Match]\nOriginalName=wlan0\n\n[Link]\nMACAddress=%s\n' "$MAC" > /etc/systemd/network/10-wlan0.link
+  log "wlan0 MAC set to $MAC"
+fi
+MP=modprobe; command -v modprobe >/dev/null || MP="/usr/local/bin/busybox modprobe"
+$MP qcom_wcnss_pil; $MP wcn36xx
+systemctl disable n564-firstboot.service
+log "done"
