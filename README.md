@@ -1,3 +1,4 @@
+If you found this project useful and want to support it and future projects: [<img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="150">](https://buymeacoffee.com/bcholodenko)
 # Mainline Linux + Debian 13 for the MiTAC N564 tablet
 
 Bring-up of a current Linux kernel (7.0, msm8916-mainline fork) and Debian 13
