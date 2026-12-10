@@ -150,7 +150,7 @@ backed-up `boot.img` and formatting `userdata`.
 ## Apps
 
 - **Navigator** (offline topo map, GPS tracks, waypoints, trackback) lives in
-  its own repository: [n564-nav](../n564-nav).
+  its own repository: https://github.com/bcholodenko/n564-nav/.
 - `n564-photo` / `n564-camera-setup` (in `debian/overlay`) take photos with
   the rear camera; see [`docs/debian-install.md`](docs/debian-install.md).
 
