@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-rtc: keep the time across power-off with the PM8916 RTC.
+
+The PMIC's RTC keeps counting while the tablet is off (as long as the battery
+is connected), but Linux cannot set it: the counter belongs to the secure
+firmware, and rtc-pm8xxx without "allow-set-time" or an nvmem offset cell
+refuses writes (hwclock --systohc: "No such device"). So the RTC reads as
+"seconds since the battery was connected", around 1970.
+
+This tool keeps the difference between that counter and real time in
+/var/lib/n564/rtc-offset:
+
+  n564-rtc restore     at boot: clock = RTC + saved offset (n564-rtc.service)
+  n564-rtc save        remember the offset, only when the clock is known good
+                       (NTP synchronised, or n564-gps-time agreed); --force
+                       saves anyway
+  n564-rtc status      what is saved and what the RTC says
+  n564-rtc check       test the RTC: does it count, can hwclock read/set it
+
+If the battery was disconnected the counter starts again from zero; restore
+notices (the RTC is behind the value saved with the offset) and does nothing.
+"""
+import datetime
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+
+RTC = "/sys/class/rtc/rtc0"
+STATE = "/var/lib/n564/rtc-offset"
+GPS_STATUS = "/run/n564-gps-time.json"
+MIN_GOOD = 1.7e9        # anything before late 2023 is not a real date
+
+
+def rtc_raw():
+    with open(RTC + "/since_epoch") as f:
+        return int(f.read())
+
+
+def rtc_tick():
+    """The RTC value just after it changes, and the system time then: gives
+    the offset to well under a second although the RTC counts whole seconds."""
+    start = rtc_raw()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        r = rtc_raw()
+        if r != start:
+            return r, time.time()
+        time.sleep(0.005)
+    return rtc_raw(), time.time()
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def clock_good():
+    try:
+        out = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        if out == "yes":
+            return "NTP"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with open(GPS_STATUS) as f:
+            g = json.load(f)
+        # agreed with GPS during this boot, within the last day
+        if g.get("ok") and time.time() - g.get("when", 0) < 86400:
+            return "GPS"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def restore():
+    st = load()
+    if not st:
+        print("no saved RTC offset yet: the clock is set once NTP or GPS has the time")
+        return 0
+    raw, now = rtc_tick()
+    if raw < st["raw"]:
+        print("RTC went back (%d < %d): battery was disconnected, saved offset is no good"
+              % (raw, st["raw"]))
+        return 0
+    t = raw + st["offset"]
+    if t < MIN_GOOD:
+        return 0
+    diff = t - now
+    if abs(diff) < 1.0:
+        print("clock already right (%+.2f s)" % diff)
+        return 0
+    time.clock_settime(time.CLOCK_REALTIME, time.time() + diff)
+    print("clock set from RTC: %s (%+.0f s)" % (datetime.datetime.now().isoformat(timespec="seconds"), diff))
+    return 0
+
+
+def save(force=False):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(os.path.dirname(STATE) + "/rtc.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)              # one save at a time
+        return _save(force)
+
+
+def _save(force):
+    src = clock_good()
+    if not src and not force:
+        print("clock not known good (no NTP or GPS yet): not saved")
+        return 0
+    raw, now = rtc_tick()
+    if now < MIN_GOOD:
+        print("system clock is not a real date: not saved")
+        return 1
+    st = {"offset": now - raw, "raw": raw, "saved": datetime.datetime.now().isoformat(timespec="seconds"),
+          "source": src or "forced"}
+    old = load()
+    if old and abs(old["offset"] - st["offset"]) < 0.5 and raw - old["raw"] < 86400:
+        return 0                     # nothing new; spare the flash
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = "%s.%d.tmp" % (STATE, os.getpid())     # the timer and a manual save may run together
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+    print("saved RTC offset (%s)" % st["source"])
+    return 0
+
+
+def status():
+    raw = rtc_raw()
+    st = load()
+    print("RTC counter:   %d s (%s)" % (raw, datetime.timedelta(seconds=raw)))
+    print("system clock:  %s, %s" % (datetime.datetime.now().isoformat(timespec="seconds"),
+                                     "known good (%s)" % clock_good() if clock_good() else "not confirmed"))
+    if st:
+        t = raw + st["offset"]
+        print("saved offset:  %s (%s); RTC + offset = %s (%+.1f s from the clock)" % (
+            st["saved"], st["source"], datetime.datetime.fromtimestamp(t).isoformat(timespec="seconds"),
+            t - time.time()))
+    else:
+        print("saved offset:  none yet")
+    return 0
+
+
+def check():
+    ok = True
+    print("RTC device:    %s (%s)" % (RTC, open(RTC + "/name").read().strip()))
+    a = rtc_raw()
+    time.sleep(2.2)
+    b = rtc_raw()
+    print("counting:      %s (%d -> %d in 2.2 s)" % ("yes" if b - a in (2, 3) else "NO", a, b))
+    ok &= b - a in (2, 3)
+    r = subprocess.run(["hwclock", "--show"], capture_output=True, text=True)
+    print("hwclock read:  %s" % (r.stdout.strip() or r.stderr.strip()))
+    r = subprocess.run(["hwclock", "--systohc"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("hwclock set:   accepted (this kernel lets Linux set the RTC)")
+    else:
+        print("hwclock set:   refused, as expected on this tablet (%s)" % (r.stderr.strip().splitlines() or ["?"])[-1])
+        print("               n564-rtc keeps the time with a saved offset instead")
+    status()
+    return 0 if ok else 1
+
+
+def main():
+    if os.geteuid() != 0 and sys.argv[1:2] in (["restore"], ["save"], ["check"]):
+        sys.exit("run with sudo")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "restore":
+        return restore()
+    if cmd == "save":
+        return save("--force" in sys.argv)
+    if cmd == "status":
+        return status()
+    if cmd == "check":
+        return check()
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

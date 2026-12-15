@@ -1,0 +1,6 @@
+[Unit]
+Description=Remember the RTC offset while the clock is known good
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/n564-rtc save

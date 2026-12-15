@@ -9,7 +9,8 @@ U=${N564_USER:-debian}
 H=$(getent passwd "$U" | cut -d: -f6)
 
 wifi() {
-	wpa_passphrase "$1" "$2" > /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+	{ printf 'ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev\nupdate_config=1\n'
+	  wpa_passphrase "$1" "$2" | grep -v '^\s*#psk='; } > /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
 	chmod 600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
 	systemctl enable --now wpa_supplicant@wlan0
 }
@@ -29,7 +30,7 @@ apt-get update
 apt-get -y --fix-broken install || true
 apt-get install -y kmod e2fsprogs openssh-server wpasupplicant iw \
 	systemd-timesyncd util-linux-extra python3-minimal \
-	sway swayidle foot wvkbd fonts-dejavu-core mesa-utils-bin \
+	sway swayidle swaybg wob foot wvkbd fonts-dejavu-core mesa-utils-bin \
 	rmtfs protection-domain-mapper tqftpserv qrtr-tools gpsd gpsd-clients
 
 echo "== locale (Macs send en_US.UTF-8 over SSH/screen)"
@@ -68,6 +69,12 @@ echo "== GPS"
 printf 'DEVICES="/run/gnss-nmea"\nGPSD_OPTIONS="-n"\n' > /etc/default/gpsd
 systemctl daemon-reload
 systemctl enable rmtfs pd-mapper tqftpserv n564-gnss gpsd.socket gpsd
+systemctl enable n564-gps-time || true
+echo "== clock kept across power-off (PMIC RTC + saved offset), settings helper, low power mode"
+systemctl enable n564-rtc.service n564-rtc-save.timer n564-lowpower.service || true
+chmod 440 /etc/sudoers.d/n564-settings 2>/dev/null || true
+ln -sf /usr/local/sbin/n564-sleep /usr/local/bin/n564-sleep
+ln -sf /usr/local/sbin/n564-rtc /usr/local/bin/n564-rtc
 
 echo "== user groups"
 for g in sudo video input audio render plugdev netdev dialout; do
@@ -79,7 +86,7 @@ grep -q '^GSK_RENDERER=' /etc/environment 2>/dev/null || \
 	printf 'GSK_RENDERER=cairo\nGDK_DISABLE=gl,vulkan\n' >> /etc/environment
 
 echo "== touchscreen desktop: sway + waybar buttons + wofi launcher + wvkbd, autologin on tty1"
-for p in waybar wofi; do apt-get install -y --no-install-recommends "$p" || true; done
+for p in waybar wofi python3-pygame fonts-dejavu-core bluez exfatprogs pcmanfm udisks2 udiskie gvfs; do apt-get install -y --no-install-recommends "$p" || true; done
 # undo an earlier Sxmo or Phosh attempt
 systemctl disable sxmo.service greetd.service 2>/dev/null || true
 rm -rf /etc/systemd/system/sxmo.service.d
@@ -90,7 +97,7 @@ fi
 [ -e "$H/.config/sway/config" ] || cat > "$H/.config/sway/config" <<'SWAY'
 # MiTAC N564 touchscreen session
 output * transform 90
-output * bg #1e2430 solid_color
+output * bg /usr/local/share/n564/wallpaper.png fill #090b0e
 font pango:DejaVu Sans 14
 default_border normal 2
 titlebar_padding 14 10
@@ -98,17 +105,69 @@ titlebar_padding 14 10
 workspace_layout tabbed
 focus_follows_mouse no
 seat * hide_cursor 2000
-bar {
-	swaybar_command waybar
-}
+# the top bar is started by n564-launcher once the home screen is up (no flash);
+# this starts it anyway if the launcher could not
+exec sh -c 'sleep 20; pgrep -x waybar >/dev/null || exec waybar'
 exec wvkbd-mobintl -L 200
-exec foot
-# volume-up toggles the on-screen keyboard, volume-down opens the app launcher
-bindsym XF86AudioRaiseVolume exec pkill -RTMIN wvkbd-mobintl
-bindsym XF86AudioLowerVolume exec pkill wofi || wofi --show drun
+# touch home screen (n564-launcher; Terminal is one of its tiles)
+exec n564-launcher
+# volume keys change the volume (also with the screen off); the bar shows it
+bindsym --locked XF86AudioRaiseVolume exec n564-volume up
+bindsym --locked XF86AudioLowerVolume exec n564-volume down
+bindsym --locked XF86AudioMute exec n564-volume mute
+exec n564-osd
+# power key: short press screen off/on, hold for the power menu; sleep
+exec n564-powerkey
 # blank after 2 minutes idle; a touch wakes it
-exec swayidle -w timeout 120 'n564-backlight off' resume 'n564-backlight on'
+exec n564-idle
+# turn the screen with the tablet (accelerometer); "Rotation Lock" in Apps toggles it
+exec n564-autorotate
+# mount SD cards and USB drives when inserted (/media/USER/LABEL); PCManFM shows them
+exec udiskie
+# start on the home screen's own workspace, full screen from its first frame
+for_window [title="^Apps$"] fullscreen enable
+workspace home
 SWAY
+# existing configs: add auto-rotation once
+grep -q n564-autorotate "$H/.config/sway/config" || printf '%s\n' \
+	'# turn the screen with the tablet (accelerometer); "Rotation Lock" in Apps toggles it' \
+	'exec n564-autorotate' >> "$H/.config/sway/config"
+grep -q 'exec udiskie' "$H/.config/sway/config" || printf '%s\n' \
+	'# mount SD cards and USB drives when inserted (/media/USER/LABEL); PCManFM shows them' \
+	'exec udiskie' >> "$H/.config/sway/config"
+# USB serial console without the /dev/console lock: when systemd sets up a
+# getty's terminal it locks /dev/console, and opening ttyGS0 only completes once
+# a USB host is connected, so the lock was never released and the screen login
+# (and sway) never started. agetty opens the port itself instead.
+install -d /etc/systemd/system/serial-getty@ttyGS0.service.d
+rm -f /etc/systemd/system/serial-getty@ttyGS0.service.d/after-tty1.conf
+printf '[Service]\nStandardInput=null\nStandardOutput=journal\nTTYReset=no\nTTYVHangup=no\nTTYVTDisallocate=no\nUtmpIdentifier=\n' > /etc/systemd/system/serial-getty@ttyGS0.service.d/no-console-lock.conf
+# Bluetooth: give hci0 its factory address at every boot
+systemctl enable n564-bt-addr.service || true
+# Wi-Fi picker: let the desktop user drive wpa_supplicant (group netdev)
+/usr/local/bin/n564-wifi --setup || true
+# existing waybar configs: tapping the Wi-Fi name opens the picker
+grep -q n564-wifi "$H/.config/waybar/config" 2>/dev/null || \
+	sed -i 's|"format-disconnected": "no Wi-Fi", "tooltip": false }|"format-disconnected": "no Wi-Fi", "tooltip": false, "on-click": "pkill -f n564-wifi \|\| n564-wifi" }|' "$H/.config/waybar/config"
+install -d /usr/local/share/applications
+cat > /usr/local/share/applications/n564-wifi.desktop <<'DESK'
+[Desktop Entry]
+Type=Application
+Name=Wi-Fi
+Comment=Choose a Wi-Fi network
+Exec=n564-wifi
+Icon=network-wireless
+Terminal=false
+DESK
+cat > /usr/local/share/applications/n564-rotation-lock.desktop <<'DESK'
+[Desktop Entry]
+Type=Application
+Name=Rotation Lock
+Comment=Lock or unlock automatic screen rotation
+Exec=sh -c 'n564-autorotate toggle | xargs -0 notify-send 2>/dev/null || true'
+Icon=object-rotate-right
+Terminal=false
+DESK
 # terminal tabs show user@host: folder instead of just "foot"
 grep -q 'n564 foot title' "$H/.bashrc" 2>/dev/null || cat >> "$H/.bashrc" <<'RC'
 # n564 foot title
@@ -128,7 +187,7 @@ chown "$U:$U" "$H/.bashrc"
 	"custom/close": { "format": "Close", "on-click": "swaymsg kill", "tooltip": false },
 	"clock": { "format": "{:%a %d %b  %H:%M}", "tooltip": false },
 	"battery": { "format": "{capacity}%", "format-charging": "{capacity}% +", "tooltip": false },
-	"network": { "interface": "wlan0", "format-wifi": "{essid}", "format-disconnected": "no Wi-Fi", "tooltip": false }
+	"network": { "interface": "wlan0", "format-wifi": "{essid}", "format-disconnected": "no Wi-Fi", "tooltip": false, "on-click": "pkill -f n564-wifi || n564-wifi" }
 }
 BAR
 [ -e "$H/.config/waybar/style.css" ] || cat > "$H/.config/waybar/style.css" <<'CSS'
@@ -161,16 +220,25 @@ chown "$U:$U" "$H/.config/sway/config"
 mkdir -p /etc/systemd/system/getty@tty1.service.d
 printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin %s --noclear %%I $TERM\n' "$U" \
 	> /etc/systemd/system/getty@tty1.service.d/autologin.conf
-grep -q 'exec sway' "$H/.bash_profile" 2>/dev/null || cat >> "$H/.bash_profile" <<'EOF'
+grep -q 'exec n564-session\|exec sway' "$H/.bash_profile" 2>/dev/null || cat >> "$H/.bash_profile" <<'EOF'
 if [ "$(tty)" = /dev/tty1 ]; then
-  # CPU drawing: the GPU path leaves artifacts on some units (n564-renderer gpu to try it)
-  export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
-  exec sway > /tmp/sway.log 2>&1
+  # sway with the renderer chosen by n564-renderer (cpu by default)
+  exec n564-session
 fi
 EOF
 chown "$U:$U" "$H/.bash_profile"
 mkdir -p "$H/.config/systemd/user/default.target.wants"
 ln -sf /etc/systemd/user/n564-autobrightness.service "$H/.config/systemd/user/default.target.wants/"
+echo "== desktop audio: PipeWire with the N564 UCM profile (/usr/share/alsa/ucm2/MiTAC/N564)"
+for p in pipewire pipewire-pulse pipewire-alsa wireplumber alsa-ucm-conf; do apt-get install -y --no-install-recommends "$p" || true; done
+systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
+usermod -aG audio "$U" || true
+echo "== the terminal is called Terminal in the app list (not Foot)"
+for f in /usr/share/applications/org.codeberg.dnkl.foot.desktop /usr/share/applications/foot.desktop; do
+	if [ -e "$f" ]; then sed -e 's/^Name=Foot$/Name=Terminal/' "$f" > "/usr/local/share/applications/${f##*/}"; fi
+done
+echo "== touch home screen (n564-launcher) in sway and waybar"
+/usr/local/sbin/n564-desktop-config "$H" || true
 chown -R "$U:$U" "$H/.config"
 echo
 echo "Done. Next:"

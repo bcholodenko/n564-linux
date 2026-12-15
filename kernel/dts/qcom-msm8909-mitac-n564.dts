@@ -13,12 +13,16 @@
 #include "qcom-msm8909-pm8916.dtsi"
 #include "qcom-msm8909-gpu.dtsi"
 #include "qcom-msm8909-camera.dtsi"
+#include "qcom-msm8909-audio.dtsi"
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
 #include <dt-bindings/soc/qcom,memshare.h>
+#include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
 
 / {
 	model = "MiTAC N564 (Mio chiron)";
@@ -29,6 +33,18 @@
 	qcom,msm-id = <245 0 258 0 265 0 275 0>;
 	qcom,pmic-id = <0x1000b 0 0 0>;
 	qcom,board-id = <0x2060b 11>;
+
+	sd_vdd: regulator-sd-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "sd_vdd";
+		regulator-min-microvolt = <2950000>;
+		regulator-max-microvolt = <2950000>;
+		gpio = <&tlmm 70 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <5000>;
+		pinctrl-0 = <&sd_vdd_default>;
+		pinctrl-names = "default";
+	};
 
 	aliases {
 		mmc0 = &sdhc_1; /* eMMC */
@@ -219,6 +235,33 @@
 		pinctrl-0 = <&als_irq_default>;
 		pinctrl-names = "default";
 	};
+
+	/*
+	 * Bosch BMA253 accelerometer (chip id 0xfa). INT1 is GPIO 96; the stock
+	 * DT also routes INT2 to GPIO 65, which is the panel's VDD enable here,
+	 * so INT2 is left unused. The AK09911 magnetometer the stock DT lists
+	 * at 0x0c is not fitted on these units (no answer with its reset
+	 * released). Mount matrix measured on the device: flat and screen up
+	 * reads z = -1 g, and held upright in portrait gravity falls on -y, and
+	 * landscape confirms x is reversed too: x and y point opposite the
+	 * screen's, z points into the screen (checked in all four positions).
+	 */
+	accelerometer@18 {
+		compatible = "bosch,bma253";
+		reg = <0x18>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <96 IRQ_TYPE_EDGE_RISING>;
+		pinctrl-0 = <&accel_int1_default>;
+		pinctrl-names = "default";
+		vdd-supply = <&pm8916_l5>;
+		vddio-supply = <&pm8916_l6>;
+		/*
+		 * Measured mount matrix: "-1","0","0", "0","-1","0", "0","0","-1".
+		 * Boot images with this property (v15-v18) reset the SoC during
+		 * boot without a log, so it is left out; n564-autorotate applies
+		 * the matrix in userspace.
+		 */
+	};
 };
 
 /* Charger + fuel gauge bus (downstream i2c-4) */
@@ -400,8 +443,14 @@
 	status = "okay";
 };
 
+/*
+ * SD card: as in the stock DT, the card's VDD comes from a load switch on
+ * GPIO 70 ("sdhci_power", power-gpios), not from L11, and card detect on
+ * GPIO 38 is active high.
+ */
 &sdhc_2 {
-	cd-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
+	cd-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
+	vmmc-supply = <&sd_vdd>;
 
 	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_default>;
 	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_default>;
@@ -433,6 +482,20 @@
 &tlmm {
 	backlight_en_default: backlight-en-default-state {
 		pins = "gpio82";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	sd_vdd_default: sd-vdd-default-state {
+		pins = "gpio70";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	accel_int1_default: accel-int1-default-state {
+		pins = "gpio96";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
@@ -517,3 +580,185 @@
 		};
 	};
 };
+
+/*
+ * Audio through the modem's QDSP6 (as on MSM8916 phones): on MSM8909 the
+ * LPASS audio interface belongs to the DSP in the modem firmware, and driving
+ * it directly from Linux (APQ8016 SBC style, boot v18/v19) reset the SoC at
+ * random points. Linux talks to the DSP over APR; the internal digital codec
+ * and the PM8916 analog codec stay under Linux. GPIO 4 ("vdd_spkdrv", pulled
+ * up in the stock DT) powers the speaker driver.
+ */
+&mpss {
+	smd-edge {
+		apr: apr {
+			compatible = "qcom,apr-v2";
+			qcom,smd-channels = "apr_audio_svc";
+			qcom,domain = <APR_DOMAIN_ADSP>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			service@3 {
+				compatible = "qcom,q6core";
+				reg = <APR_SVC_ADSP_CORE>;
+			};
+
+			service@4 {
+				compatible = "qcom,q6afe";
+				reg = <APR_SVC_AFE>;
+
+				q6afedai: dais {
+					compatible = "qcom,q6afe-dais";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#sound-dai-cells = <1>;
+
+					dai@16 {
+						reg = <PRIMARY_MI2S_RX>;
+						qcom,sd-lines = <0 1>;
+					};
+					dai@20 {
+						reg = <TERTIARY_MI2S_TX>;
+						qcom,sd-lines = <0 1>;
+					};
+				};
+			};
+
+			service@7 {
+				compatible = "qcom,q6asm";
+				reg = <APR_SVC_ASM>;
+
+				q6asmdai: dais {
+					compatible = "qcom,q6asm-dais";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#sound-dai-cells = <1>;
+
+					dai@0 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+						direction = <Q6ASM_DAI_RX>;
+					};
+					dai@1 {
+						reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+						direction = <Q6ASM_DAI_TX>;
+					};
+				};
+			};
+
+			service@8 {
+				compatible = "qcom,q6adm";
+				reg = <APR_SVC_ADM>;
+
+				q6routing: routing {
+					compatible = "qcom,q6adm-routing";
+					#sound-dai-cells = <0>;
+				};
+			};
+		};
+	};
+};
+
+&lpass {
+	status = "reserved";	/* owned by the modem's QDSP6 */
+};
+
+/*
+ * The DSP does not switch on LPASS's bus clocks itself on MSM8909 (modem
+ * crash "AHB Bus hang is detected" on its first LPASS access); the stock
+ * kernel kept them on. (Needs the ULTAUDIO clocks in gcc-msm8909, added in
+ * kernel build #15: before that they were silently dummy clocks.) n564-lpass-clocks (kernel/n564-lpass-clocks in
+ * n564-linux) holds them on.
+ */
+&soc {
+	lpass-clock-keeper {
+		compatible = "mitac,n564-lpass-clocks";
+		clocks = <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_CLK>,
+			 <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_LPM_CLK>,
+			 <&gcc GCC_ULTAUDIO_PCNOC_MPORT_CLK>,
+			 <&gcc GCC_ULTAUDIO_PCNOC_SWAY_CLK>,
+			 <&gcc GCC_ULTAUDIO_AVSYNC_XO_CLK>,
+			 <&gcc GCC_ULTAUDIO_STC_XO_CLK>;
+		clock-names = "ahbfabric-ixfabric", "ahbfabric-ixfabric-lpm",
+			      "pcnoc-mport", "pcnoc-sway", "avsync-xo", "stc-xo";
+		assigned-clocks = <&gcc ULTAUDIO_AHBFABRIC_CLK_SRC>,
+				  <&gcc ULTAUDIO_XO_CLK_SRC>;
+		assigned-clock-rates = <66670000>, <19200000>;
+	};
+};
+
+&lpass_codec {
+	status = "okay";
+};
+
+&pm8916_codec {
+	status = "okay";
+	vdd-cdc-io-supply = <&pm8916_l5>;
+	vdd-cdc-tx-rx-cx-supply = <&pm8916_l5>;
+	vdd-micbias-supply = <&pm8916_l13>;
+	qcom,mbhc-vthreshold-low = <75 150 237 450 500>;
+	qcom,mbhc-vthreshold-high = <75 150 237 450 500>;
+	qcom,hphl-jack-type-normally-open;
+};
+
+&sound {
+	compatible = "qcom,msm8916-qdsp6-sndcard";
+	status = "okay";
+	model = "N564";
+	pinctrl-0 = <&cdc_pdm_default &spk_drv_default>;
+	pinctrl-1 = <&cdc_pdm_sleep &spk_drv_default>;
+	pinctrl-names = "default", "sleep";
+	audio-routing =
+		"AMIC1", "MIC BIAS External1",
+		"AMIC2", "MIC BIAS Internal2",
+		"AMIC3", "MIC BIAS External1";
+
+	frontend0-dai-link {
+		link-name = "MultiMedia1";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	frontend1-dai-link {
+		link-name = "MultiMedia2";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	backend0-dai-link {
+		link-name = "Primary MI2S";
+		cpu {
+			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&lpass_codec 0>, <&pm8916_codec 0>;
+		};
+	};
+
+	backend1-dai-link {
+		link-name = "Tertiary MI2S";
+		cpu {
+			sound-dai = <&q6afedai TERTIARY_MI2S_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&lpass_codec 1>, <&pm8916_codec 1>;
+		};
+	};
+};
+
+&tlmm {
+	spk_drv_default: spk-drv-default-state {
+		pins = "gpio4";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};
+

@@ -34,10 +34,14 @@ p1 modem, p2 sbl1, p3 sbl1bak, p4 aboot, p5 abootbak, p6 rpm, p7 rpmbak, p8 tz, 
 
 ## Other hardware
 - SMB358 charger @0x57 and BQ27541 gauge @0x55 on blsp_i2c4 (78b8000)
-- Sensors (BMA2x2, AK09911, LTR553, RPR0521) on i2c1; NFC (PN544, NPC300) and a PCA9570 expander on i2c2; camera on i2c3
+- Sensors on i2c1 (Linux bus 0): the stock DT lists BMA2x2, AK09911, LTR553 and RPR0521. Fitted on these units:
+  RPR0521 @0x38 and a **Bosch BMA253 @0x18** (chip id 0xfa; INT1 GPIO 96, INT2 GPIO 65 is unusable
+  because it is the panel VDD enable; vdd L5, vddio L6; driver `bmc150-accel`, in the DT from boot v14).
+  The **AK09911 magnetometer @0x0c is not fitted**: no answer even with its reset (GPIO 36) driven high
+- NFC (PN544, NPC300) and a PCA9570 expander on i2c2; camera on i2c3
 - Keys: power + vol-down (PM8916 PON/RESIN), vol-up GPIO 90
 - USB VBUS is routed to the SMB358, not to PM8916 USB_IN or the PHY → no cable detection; USB device mode needs forced VBUS
-- Stock GPIO names of interest: cradle_usb_en (2), cradle_det (25), dcin_pwr_det (50), usb_host_pwren (78), dc5v_pwr_en (93), charge LEDs red 75 / green 77, sub_batt_chgen 76, sdhci_power 70
+- Stock GPIO names of interest: cradle_usb_en (2), cradle_det (25), dcin_pwr_det (50), usb_host_pwren (78), dc5v_pwr_en (93), charge LEDs red 75 / green 77, sub_batt_chgen 76, sdhci_power 70 (microSD card supply load switch, 2.95 V; card detect is GPIO 38, high = card in)
 
 ## Debugging tips
 - `fastboot boot <img>` runs a kernel from RAM without flashing

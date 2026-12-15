@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# First audio checks on the N564 (boot v18+). Needs alsa-utils.
+#   n564-audio-test info        sound cards and the codec's controls
+#   n564-audio-test speaker     route to the speaker and play a test tone
+#   n564-audio-test headphones  route to the headphone jack and play a tone
+#   n564-audio-test earpiece    route to the earpiece (if fitted) and play
+#   n564-audio-test mic         record 5 s from the built-in mic and play it back
+set -e
+C="-c 0"
+cs() { amixer $C -q cset "name=$1" "$2" || echo "  (no control '$1')"; }
+
+reset_rx() {
+	for m in "RX1 MIX1 INP1" "RX1 MIX1 INP2" "RX2 MIX1 INP1" "RX2 MIX1 INP2" \
+		 "RX3 MIX1 INP1" "RX3 MIX1 INP2"; do cs "$m" ZERO; done
+	cs "SPK DAC Switch" 0; cs "HPHL" ZERO; cs "HPHR" ZERO; cs "EAR_S" ZERO 2>/dev/null || true
+}
+
+dsp() {
+	# QDSP6 routing (boot v20+): MultiMedia1 -> Primary MI2S
+	amixer $C -q cset "name=PRI_MI2S_RX Audio Mixer MultiMedia1" 1 2>/dev/null || true
+}
+
+tone() {
+	dsp
+	cs "RX1 Digital Volume" 60; cs "RX2 Digital Volume" 60; cs "RX3 Digital Volume" 60	# 84 = 0 dB, 60 = -24 dB
+	echo "playing a 440 Hz tone for 4 s (Ctrl-C stops)"
+	timeout 6 speaker-test -D plughw:0,0 -t sine -f 440 -l 1 -c 2 -s 1 >/dev/null 2>&1 || true
+	timeout 6 speaker-test -D plughw:0,0 -t sine -f 440 -l 1 -c 2 -s 2 >/dev/null 2>&1 || true
+}
+
+case "$1" in
+info)
+	cat /proc/asound/cards
+	aplay -l
+	amixer $C controls | sed 's/.*name=//'
+	;;
+speaker)
+	reset_rx
+	cs "RX3 MIX1 INP1" RX1
+	cs "RX3 MIX1 INP2" RX2
+	cs "SPK DAC Switch" 1
+	tone
+	;;
+headphones)
+	reset_rx
+	cs "RX1 MIX1 INP1" RX1
+	cs "RX2 MIX1 INP1" RX2
+	cs "HPHL" Switch
+	cs "HPHR" Switch
+	tone
+	;;
+earpiece)
+	reset_rx
+	cs "RX1 MIX1 INP1" RX1
+	cs "RDAC2 MUX" RX1
+	cs "EAR_S" Switch
+	tone
+	;;
+mic)
+	# the built-in mic is on AMIC3 (ADC2 MUX INP3 -> ADC3); AMIC1 is not
+	# connected on this tablet (stock DT calls AMIC3 "Secondary Mic")
+	cs "CIC1 MUX" AMIC
+	cs "ADC2 MUX" INP3
+	cs "ADC3 Volume" 8
+	cs "DEC1 MUX" ADC3
+	cs "TX1 Digital Volume" 84
+	echo "recording 5 s: say something"
+	amixer $C -q cset "name=MultiMedia2 Mixer TERT_MI2S_TX" 1 2>/dev/null || true
+	arecord -D plughw:0,1 -f S16_LE -r 48000 -c 1 -d 5 /tmp/n564-mic.wav
+	reset_rx; cs "RX3 MIX1 INP1" RX1; cs "RX3 MIX1 INP2" RX2; cs "SPK DAC Switch" 1
+	dsp
+	cs "RX1 Digital Volume" 60; cs "RX2 Digital Volume" 60; cs "RX3 Digital Volume" 60
+	aplay -D plughw:0,0 /tmp/n564-mic.wav
+	;;
+*)
+	sed -n '3,9p' "$0"; exit 2 ;;
+esac

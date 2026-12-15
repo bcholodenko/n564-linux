@@ -1,0 +1,11 @@
+[Unit]
+Description=Low power mode (if it was on): CPU cap, Wi-Fi power saving, Bluetooth off
+After=n564-bt-addr.service bluetooth.service sys-subsystem-net-devices-wlan0.device
+ConditionPathExists=/var/lib/n564/lowpower
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/n564-settings-helper lowpower apply
+
+[Install]
+WantedBy=multi-user.target

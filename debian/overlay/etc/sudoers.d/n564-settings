@@ -1,0 +1,3 @@
+# The home screen's Settings page (n564-launcher) runs this helper as root
+# without a password; it accepts only radio / timezone / lowpower commands.
+%sudo ALL=(root) NOPASSWD: /usr/local/sbin/n564-settings-helper

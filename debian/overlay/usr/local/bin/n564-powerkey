@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-powerkey: the power button, and sleep while the screen is off.
+
+  short press   screen off / on
+  hold (0.8 s)  screen on and the home screen's power menu (restart, power off)
+
+systemd-logind is told to ignore the key (/etc/systemd/logind.conf.d/
+n564-power.conf); this reads it from evdev (the "pm8941_pwrkey" device; the
+user is in the input group). Started from the sway config.
+
+Sleep: when "Sleep when the screen is off" is on in Settings
+(~/.config/n564-settings.json "sleep") and the screen has been off for
+SLEEP_AFTER seconds, the tablet suspends to idle (s2idle; needs boot v24 with
+CONFIG_SUSPEND) through n564-settings-helper. The power key wakes it. It stays
+awake while sound is playing, someone is logged in over SSH, Navigator or the
+camera is open, or apt is running. After a wake-up that was not the power key
+it goes back to sleep.
+"""
+import glob
+import json
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+KEY_POWER = 116
+EV_KEY = 1
+HOLD = 0.8
+SLEEP_AFTER = 15            # s with the screen off before sleeping
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SCREEN_FLAG = os.path.join(RUN, "n564-screen.off")
+SETTINGS = os.path.expanduser("~/.config/n564-settings.json")
+HELPER = "/usr/local/sbin/n564-settings-helper"
+LAUNCHER_PID = os.path.join(RUN, "n564-launcher.pid")
+EVENT = struct.Struct("@LLHHi")     # struct input_event (32-bit ARM: 16 bytes)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def find_device():
+    for d in glob.glob("/sys/class/input/event*"):
+        try:
+            if open(d + "/device/name").read().strip() == "pm8941_pwrkey":
+                return "/dev/input/" + os.path.basename(d)
+        except OSError:
+            pass
+    return None
+
+
+def screen(cmd):
+    subprocess.run(["n564-screen", cmd], capture_output=True)
+
+
+def screen_off():
+    return os.path.exists(SCREEN_FLAG)
+
+
+def settings():
+    try:
+        return json.load(open(SETTINGS))
+    except (OSError, ValueError):
+        return {}
+
+
+def can_suspend():
+    try:
+        return "freeze" in open("/sys/power/state").read()
+    except OSError:
+        return False
+
+
+def out(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def sleep_blocker():
+    """Why the tablet must stay awake now, or None."""
+    if not settings().get("sleep", False):
+        return "sleep is off in Settings"
+    if not can_suspend():
+        return "kernel cannot suspend (needs boot v24)"
+    for f in glob.glob("/proc/asound/card*/pcm*p/sub*/status"):
+        try:
+            if "RUNNING" in open(f).read():
+                return "sound is playing"
+        except OSError:
+            pass
+    if out(["ss", "-Htn", "state", "established", "( sport = :22 )"]).strip():
+        return "someone is logged in over SSH"
+    if out(["pgrep", "-f", "n564nav"]).strip():
+        return "Navigator is open (it records the track)"
+    if out(["pgrep", "-f", "n564-camera"]).strip():
+        return "the camera is open"
+    if out(["pgrep", "-x", "apt|apt-get|dpkg|unattended-upgr"]).strip():
+        return "software is being installed"
+    return None
+
+
+def show_power_menu():
+    screen("on")
+    try:
+        pid = int(open(LAUNCHER_PID).read())
+        os.kill(pid, signal.SIGUSR1)
+    except (OSError, ValueError):
+        subprocess.Popen(["n564-launcher"], start_new_session=True)
+
+
+def boot_minus_mono():
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def main():
+    dev = find_device()
+    while dev is None:
+        log("power key device not found; retrying")
+        time.sleep(10)
+        dev = find_device()
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    log("watching", dev, "- suspend", "available" if can_suspend() else "not in this kernel")
+    pressed_at = None
+    held = False
+    slept = boot_minus_mono()
+    woke_at = 0.0
+    next_try = 0.0
+    last_reason = None
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.25)
+        now = time.monotonic()
+        # time spent suspended shows up as BOOTTIME running ahead of MONOTONIC
+        bm = boot_minus_mono()
+        if bm - slept > 1.0:
+            log("woke after %.0f s asleep" % (bm - slept))
+            woke_at = now
+            next_try = now + 3          # give the power key's press a moment to arrive
+        slept = bm
+        if r:
+            try:
+                data = os.read(fd, EVENT.size * 32)
+            except BlockingIOError:
+                data = b""
+            for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _, _, typ, code, value = EVENT.unpack_from(data, i)
+                if typ != EV_KEY or code != KEY_POWER:
+                    continue
+                if value == 1:
+                    pressed_at, held = now, False
+                elif value == 0 and pressed_at is not None:
+                    if not held:
+                        if screen_off():
+                            screen("on")
+                        else:
+                            screen("off")
+                            next_try = now + SLEEP_AFTER
+                    pressed_at = None
+                    woke_at = 0.0
+        if pressed_at is not None and not held and now - pressed_at >= HOLD:
+            held = True
+            show_power_menu()
+        # sleep once the screen has been off for a while
+        if screen_off() and pressed_at is None and now >= next_try:
+            try:
+                off_for = time.time() - int(open(SCREEN_FLAG).read().strip() or 0)
+            except (OSError, ValueError):
+                off_for = SLEEP_AFTER
+            if off_for >= SLEEP_AFTER or woke_at:
+                why = sleep_blocker()
+                if why:
+                    if why != last_reason:
+                        log("staying awake:", why)
+                        last_reason = why
+                    next_try = now + 30
+                else:
+                    last_reason = None
+                    log("sleeping")
+                    subprocess.run(["sudo", "-n", HELPER, "suspend"], capture_output=True, timeout=30)
+                    woke_at = 0.0
+                    next_try = time.monotonic() + 10
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass

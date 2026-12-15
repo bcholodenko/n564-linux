@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# n564-volume: up | down | mute   (the volume keys, from the sway config)
+# Changes the PipeWire volume in 5 % steps and shows it in the wob bar.
+SINK=@DEFAULT_AUDIO_SINK@
+case "$1" in
+  up)   wpctl set-mute "$SINK" 0; wpctl set-volume -l 1.0 "$SINK" 5%+ ;;
+  down) wpctl set-volume "$SINK" 5%- ;;
+  mute) wpctl set-mute "$SINK" toggle ;;
+  *) echo "usage: $0 up|down|mute" >&2; exit 1 ;;
+esac
+FIFO=${XDG_RUNTIME_DIR:-/tmp}/n564-wob.fifo
+if [ -p "$FIFO" ]; then
+	v=$(wpctl get-volume "$SINK" | awk '{ v = int($2 * 100 + 0.5); if ($3 == "[MUTED]") v = 0; print v }')
+	# a writer must not hang if wob is gone
+	timeout 1 sh -c "echo $v > '$FIFO'" 2>/dev/null
+fi

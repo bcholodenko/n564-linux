@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-gps-time: set the system clock from GPS when gpsd has a fix.
+
+The N564 keeps no time while off (the PMIC RTC starts at 1970), so offline the
+clock is whatever was saved at the last shutdown. This service watches gpsd
+(localhost:2947) and, once several fixes in a row agree, steps the clock to GPS
+time when it is off by more than a second. With network time (NTP) in sync it
+only steps for big errors (over 30 s), so NTP stays in charge online. It then
+saves the time where systemd restores it from at boot, and checks again every
+10 minutes. Each result goes to /run/n564-gps-time.json, and n564-rtc saves
+the RTC offset so the time survives power-off.
+
+NMEA time without a PPS pulse arrives a few tenths of a second late; LATENCY
+allows for that, so the result is good to roughly 0.2 s.
+
+  n564-gps-time            run (systemd: n564-gps-time.service)
+  n564-gps-time --once     set the clock once and exit (needs a fix)
+"""
+import datetime
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+LATENCY = 0.3          # s between the fix's time and its NMEA arriving here
+AGREE = 3              # fixes in a row that must agree before stepping
+STEP_MIN = 1.0         # s: smaller errors are left alone
+STEP_MIN_NTP = 30.0    # s: when NTP is synchronised
+RECHECK = 600          # s between checks once the clock is right
+CLOCK_FILE = "/var/lib/systemd/timesync/clock"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def ntp_synced():
+    try:
+        out = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return out == "yes"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def offsets():
+    """Yield (gps_time - system_time) in seconds for each gpsd fix."""
+    with socket.create_connection(("127.0.0.1", 2947), timeout=10) as s:
+        s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+        s.settimeout(120)
+        for line in s.makefile("r", encoding="utf-8", errors="replace"):
+            now = time.time()
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("class") != "TPV" or m.get("mode", 0) < 2 or not m.get("time"):
+                continue
+            try:
+                t = datetime.datetime.fromisoformat(m["time"].replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if t < 1.7e9:          # before 2023: GPS week rollover or a bogus fix
+                continue
+            yield t + LATENCY - now
+
+
+STATUS = "/run/n564-gps-time.json"
+
+
+def save_clock(off, stepped):
+    """Record the result (Settings shows it) and keep the time for power-off."""
+    try:
+        with open(STATUS + ".tmp", "w") as f:
+            json.dump({"ok": True, "when": time.time(), "offset": round(off, 2), "stepped": stepped}, f)
+        os.chmod(STATUS + ".tmp", 0o644)
+        os.replace(STATUS + ".tmp", STATUS)
+    except OSError:
+        pass
+    # systemd restores this file's mtime at boot if nothing better is known
+    try:
+        os.makedirs(os.path.dirname(CLOCK_FILE), exist_ok=True)
+        with open(CLOCK_FILE, "a"):
+            pass
+        os.utime(CLOCK_FILE, None)
+    except OSError:
+        pass
+    # the PMIC RTC cannot be set; n564-rtc remembers its offset instead
+    try:
+        subprocess.run(["/usr/local/sbin/n564-rtc", "save"], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def check_once():
+    """Wait for agreeing fixes and step the clock if needed. True when done."""
+    seen = []
+    for off in offsets():
+        seen.append(off)
+        seen = seen[-AGREE:]
+        if len(seen) < AGREE or max(seen) - min(seen) > 0.5:
+            continue
+        off = sorted(seen)[len(seen) // 2]
+        limit = STEP_MIN_NTP if ntp_synced() else STEP_MIN
+        if abs(off) <= limit:
+            log("clock agrees with GPS (%+.2f s)" % off)
+            save_clock(off, False)
+            return True
+        before = datetime.datetime.now().isoformat(timespec="seconds")
+        time.clock_settime(time.CLOCK_REALTIME, time.time() + off)
+        log("clock set from GPS: %s -> %s (%+.1f s)" % (
+            before, datetime.datetime.now().isoformat(timespec="seconds"), off))
+        save_clock(off, True)
+        return True
+    return False
+
+
+def main():
+    once = "--once" in sys.argv
+    while True:
+        try:
+            done = check_once()
+        except socket.timeout:
+            log("no fix from gpsd yet; waiting")
+            done = False
+        except OSError as e:
+            log("gpsd not reachable (%s); retrying" % e)
+            done = False
+        if once and done:
+            return 0
+        time.sleep(RECHECK if done else 30)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

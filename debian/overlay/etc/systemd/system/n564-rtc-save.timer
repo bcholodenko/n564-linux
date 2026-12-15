@@ -1,0 +1,9 @@
+[Unit]
+Description=Remember the RTC offset hourly (in case the battery runs flat)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

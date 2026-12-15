@@ -1,0 +1,220 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Rotate the sway desktop with the BMA253 accelerometer (touch follows).
+
+  n564-autorotate              run (started from the sway config)
+  n564-autorotate lock         keep the current orientation
+  n564-autorotate unlock       follow the accelerometer again
+  n564-autorotate toggle       lock <-> unlock
+  n564-autorotate status       orientation, lock, raw reading
+
+Orientations (as held): portrait (upright), landscape (turned clockwise from
+portrait), portrait-flipped, landscape-flipped. Needs boot v15 or later (the
+device tree's mount matrix); with an older DT the N564 matrix is used.
+
+Files in $XDG_RUNTIME_DIR:
+  n564-rotation.lock     present = locked
+  n564-orientation       the orientation the accelerometer says (for apps)
+  n564-rotation.owner    pid of an app that rotates the screen itself
+                         (Navigator); while it runs, only n564-orientation is
+                         updated, and the desktop is put back when it exits
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+LOCK = os.path.join(RUN, "n564-rotation.lock")
+STATE = os.path.join(RUN, "n564-orientation")
+OWNER = os.path.join(RUN, "n564-rotation.owner")
+BLANK = os.path.join(RUN, "n564-backlight.off")
+
+# sway output transform for each way of holding the tablet (panel is native portrait)
+TRANSFORMS = {"portrait": "normal", "landscape": "90",
+              "portrait-flipped": "180", "landscape-flipped": "270"}
+# The digitizer reports in the landscape frame and wlroots does not rotate
+# absolute touch input with the output, so each orientation needs a libinput
+# calibration matrix (landscape-frame -> orientation-frame).
+# Portrait measured on the device (2026-12-11): x = 1 - raw y, y = raw x.
+TOUCH = {"landscape": "1 0 0 0 1 0", "portrait": "0 -1 1 1 0 0",
+         "portrait-flipped": "0 1 0 -1 0 1", "landscape-flipped": "-1 0 1 0 -1 1"}
+# BMA253 mount on the N564, measured on the device in all four positions:
+# chip x and y both point opposite the screen's, z into the screen. (Boot
+# v15's DT matrix was wrong; for this chip the daemon always uses this one.)
+N564_MATRIX = ((-1, 0, 0), (0, -1, 0), (0, 0, -1))
+
+POLL = 0.25          # s between readings
+SETTLE = 0.6         # s an orientation must hold before rotating
+MIN_TILT = 0.55      # in-plane gravity (g) needed: lying flat never rotates
+MARGIN = 0.25        # dominant axis must beat the other by this much (g)
+
+
+def find_accel():
+    for d in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+        try:
+            name = open(os.path.join(d, "name")).read().strip()
+        except OSError:
+            continue
+        if os.path.exists(os.path.join(d, "in_accel_x_raw")):
+            return d, name
+    return None, None
+
+
+def mount_matrix(d, name):
+    if name.startswith("bma25"):
+        return N564_MATRIX
+    try:
+        txt = open(os.path.join(d, "in_mount_matrix")).read()
+        m = tuple(tuple(float(v) for v in row.split(",")) for row in txt.strip().split(";"))
+        if len(m) == 3 and all(len(r) == 3 for r in m):
+            ident = m == ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+            if not (ident and name.startswith("bma25")):
+                return m
+    except (OSError, ValueError):
+        pass
+    return N564_MATRIX
+
+
+def read_g(d, m):
+    raw = []
+    for a in "xyz":
+        with open(os.path.join(d, "in_accel_%s_raw" % a)) as f:
+            raw.append(float(f.read()))
+    v = [sum(m[r][c] * raw[c] for c in range(3)) for r in range(3)]
+    n = max(1e-6, (v[0] ** 2 + v[1] ** 2 + v[2] ** 2) ** 0.5)
+    return [c / n for c in v], raw
+
+
+def classify(g):
+    """Device frame after the mount matrix: x right, y up, z out of the
+    screen; the reading points up (away from gravity)."""
+    x, y, _ = g
+    if (x * x + y * y) ** 0.5 < MIN_TILT:
+        return None
+    if abs(y) > abs(x) + MARGIN:
+        return "portrait" if y > 0 else "portrait-flipped"
+    if abs(x) > abs(y) + MARGIN:
+        return "landscape" if x < 0 else "landscape-flipped"
+    return None
+
+
+def swaymsg(*args):
+    try:
+        return subprocess.run(["swaymsg", *args], capture_output=True, text=True,
+                              timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def outputs():
+    try:
+        return [o["name"] for o in json.loads(swaymsg("-t", "get_outputs", "-r") or "[]")]
+    except ValueError:
+        return []
+
+
+def apply(orientation):
+    for name in outputs():
+        swaymsg("--", "output", name, "transform", TRANSFORMS[orientation])
+    swaymsg("--", "input", "type:touch", "calibration_matrix", *TOUCH[orientation].split())
+
+
+def owner_alive():
+    try:
+        pid = int(open(OWNER).read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def write_state(o):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(o + "\n")
+    os.replace(tmp, STATE)
+
+
+def run():
+    d, name = find_accel()
+    if not d:
+        sys.exit("n564-autorotate: no accelerometer (boot v14 or later needed)")
+    m = mount_matrix(d, name)
+    applied = None          # what we last set on the desktop
+    seen, since = None, 0.0
+    owned = False
+    while True:
+        if os.path.exists(BLANK):
+            time.sleep(1)
+            continue
+        try:
+            g, _ = read_g(d, m)
+        except OSError:
+            time.sleep(1)
+            continue
+        o = classify(g)
+        now = time.monotonic()
+        if o != seen:
+            seen, since = o, now
+        stable = seen if (seen and now - since >= SETTLE) else None
+        if stable:
+            try:
+                cur = open(STATE).read().strip()
+            except OSError:
+                cur = None
+            if cur != stable:
+                write_state(stable)
+        busy = owner_alive()
+        if owned and not busy:
+            applied = None              # the app is gone: put the desktop right
+        owned = busy
+        if not busy:
+            target = stable or applied
+            if os.path.exists(LOCK):
+                target = applied or target
+                if applied is None and target is None:
+                    target = "landscape"
+            if target and target != applied:
+                apply(target)
+                applied = target
+        time.sleep(POLL)
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        run()
+    elif cmd in ("lock", "unlock", "toggle"):
+        locked = os.path.exists(LOCK)
+        if cmd == "lock" or (cmd == "toggle" and not locked):
+            open(LOCK, "w").close()
+            print("rotation locked")
+        else:
+            try:
+                os.remove(LOCK)
+            except FileNotFoundError:
+                pass
+            print("rotation follows the tablet")
+    elif cmd == "status":
+        d, name = find_accel()
+        print("accelerometer:", name or "none")
+        if d:
+            m = mount_matrix(d, name)
+            g, raw = read_g(d, m)
+            print("raw x y z:", " ".join("%d" % r for r in raw))
+            print("up vector:", " ".join("%+.2f" % c for c in g), "->", classify(g) or "flat/undecided")
+        try:
+            print("orientation:", open(STATE).read().strip())
+        except OSError:
+            print("orientation: (daemon not running)")
+        print("locked:", os.path.exists(LOCK), "  app owns rotation:", owner_alive())
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

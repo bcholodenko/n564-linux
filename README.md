@@ -1,4 +1,5 @@
 If you found this project useful and want to support it and future projects: [<img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="150">](https://buymeacoffee.com/bcholodenko)
+
 # Mainline Linux + Debian 13 for the MiTAC N564 tablet
 
 Bring-up of a current Linux kernel (7.0, msm8916-mainline fork) and Debian 13
@@ -33,22 +34,28 @@ pitfalls: [`docs/debian-install.md`](docs/debian-install.md).
 | Feature | Status |
 |---|---|
 | Boot via stock aboot (`fastboot boot`/`flash boot`) | ✅ no lk2nd required |
-| Display | ✅ simple-framebuffer left on by the bootloader (no GPU acceleration yet) |
+| Display | ✅ `n564-mdp3-drm` (boot v24+): our own KMS driver on the bootloader-configured MDP3 scanout, zero-copy flips on the 60 Hz frame interrupt; simple-framebuffer as fallback. sway can draw on the Adreno straight into its scanout buffers (Mesa kmsro, `n564-renderer gpu`) |
 | Touchscreen | ✅ MStar MSG28xx (patched `msg2638` driver) |
-| Buttons (power, vol±) | ✅ |
+| Buttons (power, vol±) | ✅ power: short press screen off/on, hold for the power menu (`n564-powerkey`); volume keys change the volume with an on-screen bar |
+| Suspend (s2idle) | 🟡 boot v25 (kernel #16, `CONFIG_SUSPEND`, display power domain kept on): sleeps when the screen is off, power key wakes it; opt-in in Settings, test with `sudo n564-sleep test` |
 | eMMC | ✅ |
+| microSD | ✅ UHS-I SDR104 (boot v23: card supply on GPIO 70); exFAT, auto-mount with udiskie, PCManFM |
 | Battery gauge | ✅ BQ27541 |
 | USB device mode (serial console + network) | ✅ (VBUS-forcing patches, see below) |
-| Wi-Fi | ✅ 2.4 + 5 GHz (`wcn36xx`, firmware copied from the stock partitions) |
+| Wi-Fi | ✅ 2.4 + 5 GHz (`wcn36xx`, firmware copied from the stock partitions); touch picker `n564-wifi` |
 | Charging | ✅ SMB358 driver with stock limits (1.8 A, 4.08 V) |
-| GPU (Adreno 304) | ✅ render-only, OpenGL ES 3.0 / GL 3.1 via stock Mesa (reported as A305); firmware `a300_pm4.fw`/`a300_pfp.fw` from the stock system partition |
-| DSI panel / display engine | ❌ MDP3 is not supported by mainline DRM; simplefb only |
+| GPU (Adreno 304) | ✅ OpenGL ES 3.0 / GL 3.1 via stock Mesa freedreno (reported as FD305), for apps and for sway; glmark2-es2-wayland score 108–109 at 600×1024 fullscreen on both test units; firmware `a300_pm4.fw`/`a300_pfp.fw` from the stock system partition |
+| DSI panel / display engine | 🟡 MDP3 has no mainline DRM driver: `n564-mdp3-drm` drives the scanout (DMA_P) only; the DSI link, timing and panel stay as the bootloader set them, so the panel cannot be powered off (screen off = backlight off) |
 | Ambient light sensor (RPR-0521), auto-brightness, idle blanking | ✅ |
-| GPS (GNSS engine in the modem firmware, via QMI LOC → gpsd) | ✅ GPS + GLONASS + SBAS, cold fix in ~50 s, ±3 m (needs memshare, boot v13+) |
-| Rear camera (OV8856) | ✅ photos via libcamera's software ISP (`n564-photo`), ~10–15 fps; new camss VFE 3.2 backend. No autofocus |
-| Desktop | ✅ touch-friendly sway (tabbed, button bar, launcher, on-screen keyboard), CPU renderer |
+| GPS (GNSS engine in the modem firmware, via QMI LOC → gpsd) | ✅ GPS + GLONASS + SBAS, cold fix in ~50 s, ±3 m (needs memshare, boot v13+); sets the clock offline (`n564-gps-time`); time kept across power-off via the PMIC RTC counter and a saved offset (`n564-rtc`, the RTC itself cannot be set) |
+| Rear camera (OV8856) | ✅ `n564-camera` touch camera app (live view, gallery, GPS EXIF) and `n564-photo` on the command line, via libcamera's software ISP; new camss VFE 3.2 backend. No autofocus |
+| Desktop | ✅ touch-friendly sway: `n564-launcher` home screen (full screen, big app tiles, volume/brightness sliders, open windows) with a Settings page (radios, display, sound, low power mode, time zone, storage, about), weather on the landscape home screen (GPS + Open-Meteo), tabbed apps, top bar, on-screen keyboard; GPU or CPU drawing (`n564-renderer`) |
 | zram compressed swap | ✅ |
-| Audio, accelerometer, NFC, Bluetooth | ❌ untested |
+| Accelerometer (Bosch BMA253) | ✅ desktop auto-rotation with the touchscreen following in all four orientations (`n564-autorotate`, applies the mount matrix itself; DT images v15–v18 with a mount-matrix property reset during boot) |
+| Magnetometer / compass | ❌ not fitted (the stock DT's AK09911 does not answer) |
+| Bluetooth | ✅ controller up (btqcomsmd); factory address from persist by `n564-bt-addr` |
+| Audio | 🟡 speaker and built-in mic (AMIC3) work (boot v22+: QDSP6 in the modem + kernel #15 audio clocks + `n564-lpass-clocks`); desktop sound through PipeWire with the N564 UCM profile; headphones untested |
+| NFC | ❌ not yet |
 
 ## Repository layout
 
@@ -58,8 +65,12 @@ kernel/dts/       qcom-msm8909-pm8916.dtsi, qcom-msm8909-gpu.dtsi, qcom-msm8909-
 kernel/config-*   full kernel .config used for the Debian install
 lk2nd/            optional lk2nd device entry (not needed with stock aboot)
 debian/           image build script, overlay (USB gadget, firstboot, networkd)
+kernel/n564-mdp3-drm/    KMS driver for the bootloader-configured MDP3 scanout
+kernel/n564-mdp3-probe/  test module: MDP3 registers, scanout of a Linux buffer
+kernel/n564-lpass-clocks/ keeps the LPASS bus clocks on for audio
 tools/            mkbootimg.py (stock-aboot compatible), n564-camtest (raw camera test),
-                  tsprobe.c (bring-up helper)
+                  tsprobe.c (bring-up helper), make-art.py (icons, wallpaper),
+                  update/ (update script for installed tablets)
 test-initramfs/   busybox /init used for RAM-only hardware test images
 docs/             hardware notes and Debian install notes
 ```
@@ -143,6 +154,12 @@ The filesystem is 2 GB and is grown on the device with `resize2fs`.
    sudo systemctl enable --now wpa_supplicant@wlan0
    ```
 
+Tablets installed earlier are brought up to date with
+`tools/update/install-2026-12-11.sh`: copy it with the tools it installs (and
+`exfat.ko`, `nls_utf8.ko`, `n564-lpass-clocks.ko` built for the running
+kernel) into one folder on the tablet, run `sudo ./install.sh`, then flash boot
+v23. It is safe to run again.
+
 The Android `system`, `modem` and `persist` partitions are left intact (they
 provide the Wi-Fi firmware), so Android can be restored by flashing the
 backed-up `boot.img` and formatting `userdata`.
@@ -150,9 +167,18 @@ backed-up `boot.img` and formatting `userdata`.
 ## Apps
 
 - **Navigator** (offline topo map, GPS tracks, waypoints, trackback) lives in
-  its own repository: https://github.com/bcholodenko/n564-nav/.
-- `n564-photo` / `n564-camera-setup` (in `debian/overlay`) take photos with
-  the rear camera; see [`docs/debian-install.md`](docs/debian-install.md).
+  its own repository: [n564-nav](../n564-nav).
+- `n564-launcher`: touch home screen with app tiles, open windows, sliders,
+  weather (landscape) and a Settings page (radios, display, sound, low power
+  mode, sleep, time zone, storage, about)
+- `n564-camera`: camera app (live view, gallery, GPS EXIF); `n564-photo` on
+  the command line
+- `n564-wifi` (Wi-Fi picker), `n564-powerkey` (power key, sleep),
+  `n564-volume`/`n564-osd` (volume keys and bar), `n564-autorotate`,
+  `n564-renderer` (GPU or CPU drawing), `n564-gps-time` and `n564-rtc`
+  (clock from GPS, kept across power-off), `n564-sleep` (suspend test)
+
+See [`docs/debian-install.md`](docs/debian-install.md) for each.
 
 ## Kernel changes
 
@@ -173,7 +199,11 @@ backed-up `boot.img` and formatting `userdata`.
   by the active format (TRY/G_FMT/open no longer reset it, which made
   libcamera's stream start fail with EPIPE)
 - The PM8916 RTC stays read-only: allowing the kernel to set it caused a
-  reset loop
+  reset loop (`n564-rtc` keeps a saved offset instead)
+- `gcc-msm8909`: the ULTAUDIO/codec clocks (audio), and MDSS_GDSC always on,
+  so the bootloader's display survives suspend
+- `CONFIG_SUSPEND` (s2idle; boot v24+), kernel release
+  `7.0.0-msm8916-sleep-…` so its modules sit beside the older ones
 
 These are bring-up patches, not yet in upstreamable shape.
 

@@ -1,0 +1,92 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Start audio one step at a time (to find which step resets the N564).
+
+  n564-audio-steps [playback|capture] [rate]
+  sudo n564-audio-steps regs     do prepare's register writes by hand, one by one
+
+Each step prints, syncs the disk and waits 4 s, so the last line you see
+before a reset names the step that caused it.
+"""
+import ctypes
+import os
+import sys
+import time
+
+regs = len(sys.argv) > 1 and sys.argv[1] == "regs"
+capture = len(sys.argv) > 1 and sys.argv[1] == "capture"
+rate = int(sys.argv[2]) if len(sys.argv) > 2 else 48000
+a = ctypes.CDLL("libasound.so.2")
+pcm = ctypes.c_void_p()
+hw = ctypes.c_void_p()
+
+
+def step(msg):
+    print(msg, flush=True)
+    os.sync()
+    time.sleep(4)
+
+
+def check(r, what):
+    if r < 0:
+        a.snd_strerror.restype = ctypes.c_char_p
+        sys.exit("%s failed: %s" % (what, a.snd_strerror(r).decode()))
+
+
+step("1. opening hw:0,0 for %s" % ("capture" if capture else "playback"))
+check(a.snd_pcm_open(ctypes.byref(pcm), b"hw:0,0", 1 if capture else 0, 0), "open")
+step("2. opened; setting hw params (this sets the audio clocks), %d Hz" % rate)
+check(a.snd_pcm_hw_params_malloc(ctypes.byref(hw)), "malloc")
+check(a.snd_pcm_hw_params_any(pcm, hw), "any")
+check(a.snd_pcm_hw_params_set_access(pcm, hw, 3), "access")        # RW_INTERLEAVED
+check(a.snd_pcm_hw_params_set_format(pcm, hw, 2), "format")        # S16_LE
+check(a.snd_pcm_hw_params_set_channels(pcm, hw, 1 if capture else 2), "channels")
+r = ctypes.c_uint(rate)
+check(a.snd_pcm_hw_params_set_rate_near(pcm, hw, ctypes.byref(r), None), "rate")
+check(a.snd_pcm_hw_params(pcm, hw), "hw_params")
+if regs:
+    import mmap
+    import struct
+    LPAIF = 0x07708000
+    RDMA0 = 0x8400                       # read DMA channel 0 (playback)
+    fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+    m = mmap.mmap(fd, 0x10000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=LPAIF)
+
+    def rd(off):
+        return struct.unpack_from("<I", m, off)[0]
+
+    def wr(off, v):
+        struct.pack_into("<I", m, off, v)
+
+    step("3a. reading the playback DMA registers")
+    vals = [rd(RDMA0 + 4 * i) for i in range(5)]
+    step("3b. read OK: CTL %08x BASE %08x BUFF %08x CURR %08x PER %08x" % tuple(vals))
+    wr(RDMA0 + 0x10, 0x3ff)              # period
+    step("3c. wrote the period register OK (read back %08x); writing the buffer length" % rd(RDMA0 + 0x10))
+    wr(RDMA0 + 0x8, 0xfff)
+    step("3d. wrote the buffer length OK; writing the buffer address (0x9f000000, normal RAM)")
+    wr(RDMA0 + 0x4, 0x9f000000)
+    step("3e. wrote the buffer address OK (read back %08x); switching the DMA engine ON" % rd(RDMA0 + 0x4))
+    wr(RDMA0, vals[0] | 1)
+    step("3f. DMA engine ran 4 s without a reset (CURR %08x); switching it off" % rd(RDMA0 + 0xC))
+    wr(RDMA0, vals[0] & ~1)
+    print("done: the registers and the DMA engine both work from Linux", flush=True)
+    sys.exit(0)
+step("3. hw params set (%d Hz); preparing" % r.value)
+check(a.snd_pcm_prepare(pcm), "prepare")
+step("4. prepared; starting the DMA transfer (playing silence / recording)")
+frames = r.value // 10
+buf = ctypes.create_string_buffer(frames * 4)
+t0 = time.time()
+n = 0
+while time.time() - t0 < 4:
+    if capture:
+        got = a.snd_pcm_readi(pcm, buf, frames)
+    else:
+        got = a.snd_pcm_writei(pcm, buf, frames)
+    if got < 0:
+        a.snd_pcm_recover(pcm, got, 1)
+    else:
+        n += got
+print("5. ran 4 s, %d frames moved: the transfer works" % n, flush=True)
+a.snd_pcm_close(pcm)

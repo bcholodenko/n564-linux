@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-settings-helper: the root parts of the home screen's Settings page.
+
+Run by n564-launcher through sudo without a password
+(/etc/sudoers.d/n564-settings), so it accepts only these exact commands:
+
+  radio wlan|bluetooth|all on|off     soft-block radios (rfkill)
+  timezone Area/City                  set the time zone (must exist in zoneinfo)
+  lowpower on|off|apply|status        low power mode (kept across reboots)
+  suspend                             sleep now (n564-powerkey, screen off)
+  power reboot|poweroff               restart or power off (home screen menu)
+
+Low power mode: CPU capped at 800 MHz, Wi-Fi power saving on, Bluetooth off.
+The desktop side (dimmer screen, screen off after 30 s) is done by the
+launcher and n564-idle, which read /var/lib/n564/lowpower too.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+STATE_DIR = "/var/lib/n564"
+FLAG = STATE_DIR + "/lowpower"            # exists = low power mode on
+SAVED = STATE_DIR + "/lowpower-saved.json"
+CPU_CAP_KHZ = 800000
+
+
+def sbin(prog):
+    for d in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        if os.access(os.path.join(d, prog), os.X_OK):
+            return os.path.join(d, prog)
+    return prog
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+        return True
+    except OSError:
+        return False
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rfkills(kind):
+    for d in glob.glob("/sys/class/rfkill/rfkill*"):
+        t = read(d + "/type")
+        if kind == "all" or t == kind:
+            yield d
+
+
+def radio(kind, on):
+    found = False
+    for d in rfkills(kind):
+        found = True
+        write(d + "/soft", 0 if on else 1)
+    if kind in ("bluetooth", "all") and on:
+        subprocess.run([sbin("bluetoothctl"), "power", "on"], capture_output=True, timeout=10)
+    return 0 if found else 1
+
+
+def radio_on(kind):
+    ds = list(rfkills(kind))
+    return bool(ds) and all(read(d + "/soft") == "0" for d in ds)
+
+
+def timezone(zone):
+    if not re.fullmatch(r"[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+){0,2}", zone) or ".." in zone:
+        return 2
+    if not os.path.isfile(os.path.join("/usr/share/zoneinfo", zone)):
+        return 2
+    return subprocess.run(["timedatectl", "set-timezone", zone]).returncode
+
+
+def wifi_powersave(on):
+    subprocess.run([sbin("iw"), "dev", "wlan0", "set", "power_save", "on" if on else "off"],
+                   capture_output=True, timeout=10)
+
+
+def wifi_powersave_get():
+    out = subprocess.run([sbin("iw"), "dev", "wlan0", "get", "power_save"],
+                         capture_output=True, text=True, timeout=10).stdout
+    return "on" in out.lower()
+
+
+def cpu_cap(on):
+    for p in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
+        top = int(read(p + "/cpuinfo_max_freq", "0") or 0)
+        if not top:
+            continue
+        if on:
+            freqs = [int(x) for x in read(p + "/scaling_available_frequencies").split() if x.isdigit()]
+            cap = max([f for f in freqs if f <= CPU_CAP_KHZ] or [min(CPU_CAP_KHZ, top)])
+            write(p + "/scaling_max_freq", cap)
+        else:
+            write(p + "/scaling_max_freq", top)
+
+
+def lowpower(cmd):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if cmd == "status":
+        print("on" if os.path.exists(FLAG) else "off")
+        return 0
+    if cmd == "on" and not os.path.exists(FLAG):
+        # remember what to put back afterwards
+        saved = {"bluetooth": radio_on("bluetooth"), "wifi_powersave": wifi_powersave_get()}
+        with open(SAVED, "w") as f:
+            json.dump(saved, f)
+        open(FLAG, "w").close()
+    elif cmd == "off" and os.path.exists(FLAG):
+        os.remove(FLAG)
+        try:
+            saved = json.load(open(SAVED))
+        except (OSError, ValueError):
+            saved = {"bluetooth": True, "wifi_powersave": False}
+        cpu_cap(False)
+        wifi_powersave(saved.get("wifi_powersave", False))
+        if saved.get("bluetooth"):
+            radio("bluetooth", True)
+        return 0
+    if os.path.exists(FLAG):               # on, or apply at boot
+        cpu_cap(True)
+        wifi_powersave(True)
+        radio("bluetooth", False)
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if os.geteuid() != 0:
+        sys.exit("run as root (the launcher uses: sudo -n n564-settings-helper ...)")
+    if len(a) == 3 and a[0] == "radio" and a[1] in ("wlan", "bluetooth", "all") and a[2] in ("on", "off"):
+        return radio(a[1], a[2] == "on")
+    if len(a) == 2 and a[0] == "timezone":
+        return timezone(a[1])
+    if len(a) == 2 and a[0] == "lowpower" and a[1] in ("on", "off", "apply", "status"):
+        return lowpower(a[1])
+    if len(a) == 2 and a[0] == "power" and a[1] in ("reboot", "poweroff"):
+        return subprocess.run(["systemctl", a[1]]).returncode
+    if a == ["suspend"]:
+        return subprocess.run(["systemctl", "suspend"]).returncode
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

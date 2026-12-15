@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# n564-osd: the volume bar (wob), fed by n564-volume through a FIFO.
+FIFO=${XDG_RUNTIME_DIR:-/tmp}/n564-wob.fifo
+command -v wob >/dev/null || exit 0
+rm -f "$FIFO"; mkfifo "$FIFO"
+# opened read-write, the FIFO never reaches end-of-file between key presses
+exec 3<> "$FIFO"
+exec wob -c /usr/local/share/n564/wob.ini <&3

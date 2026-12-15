@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-sleep: test suspend-to-idle on the N564 before turning it on.
+
+  sudo n564-sleep test [SECONDS]   sleep for SECONDS (default 20), woken by
+                                   the RTC alarm or the power key, then check
+                                   that Wi-Fi, touch, sound, GPS and the
+                                   display came back
+  n564-sleep status                what the kernel offers
+
+Needs boot v24 (kernel with CONFIG_SUSPEND). Sleep happens through systemd
+(systemctl suspend), as it will in normal use, so its sleep hooks run too.
+"""
+import glob
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+def read(p, d=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return d
+
+
+def status():
+    print("sleep states:  %s" % (read("/sys/power/state") or "none (kernel without CONFIG_SUSPEND)"))
+    print("mem_sleep:     %s" % (read("/sys/power/mem_sleep") or "-"))
+    # input devices that can wake the tablet (inputN/device/power/wakeup)
+    names = {read(w.rsplit("/device/power/wakeup", 1)[0] + "/name")
+             for w in glob.glob("/sys/class/input/input*/device/power/wakeup") if read(w) == "enabled"}
+    print("wake sources:  %s" % (", ".join(sorted(n for n in names if n)) or "-"))
+    print("RTC alarm:     %s" % ("yes" if os.path.exists("/sys/class/rtc/rtc0/wakealarm") else "no"))
+    return 0
+
+
+def checks():
+    res = {}
+    res["Wi-Fi"] = read("/sys/class/net/wlan0/operstate", "missing")
+    res["touch"] = "ok" if any(read(n) == "MStar TouchScreen" for n in glob.glob("/sys/class/input/input*/name")) else "MISSING"
+    res["sound card"] = "ok" if os.path.exists("/proc/asound/card0") else "MISSING"
+    res["modem"] = read("/sys/class/remoteproc/remoteproc0/state", "?")
+    res["Wi-Fi firmware"] = read("/sys/class/remoteproc/remoteproc1/state", "?")
+    try:
+        with socket.create_connection(("127.0.0.1", 2947), timeout=3) as s:
+            s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+            s.settimeout(3)
+            data = s.recv(4096).decode(errors="replace")
+        res["gpsd"] = "answers" if "VERSION" in data else "silent"
+    except OSError:
+        res["gpsd"] = "not reachable"
+    return res
+
+
+def test(secs):
+    if os.geteuid() != 0:
+        sys.exit("run with sudo")
+    if "freeze" not in read("/sys/power/state"):
+        sys.exit("this kernel cannot suspend: flash boot v24 (CONFIG_SUSPEND) first")
+    before = checks()
+    print("before:", ", ".join("%s %s" % kv for kv in before.items()))
+    with open("/sys/class/rtc/rtc0/wakealarm", "w") as f:
+        f.write("0")
+    with open("/sys/class/rtc/rtc0/wakealarm", "w") as f:
+        f.write("+%d" % secs)
+    print("sleeping for %d s (or press the power key) ..." % secs, flush=True)
+    b0 = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+    t0 = time.time()
+    r = subprocess.run(["systemctl", "suspend"], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("systemctl suspend failed: " + (r.stderr.strip() or "?"))
+    # systemctl returns before the sleep; wait until we have been frozen and thawed
+    deadline = time.monotonic() + secs + 60
+    while time.monotonic() < deadline:
+        b = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+        if b - b0 > 1:
+            break
+        time.sleep(0.2)
+    asleep = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC) - b0
+    print("back after %.0f s, %.1f s of it asleep" % (time.time() - t0, asleep))
+    irq = read("/sys/power/pm_wakeup_irq")
+    if irq:
+        print("woken by IRQ %s" % irq)
+    if asleep < 1:
+        print("NOT ASLEEP: something kept it awake. See: journalctl -b -u systemd-suspend; "
+              "cat /sys/kernel/debug/wakeup_sources")
+    time.sleep(5)          # let Wi-Fi reconnect
+    after = checks()
+    for k in after:
+        flag = "" if after[k] == before[k] else "   <-- was %s" % before[k]
+        print("after: %-15s %s%s" % (k, after[k], flag))
+    print("Also check: the screen and touch work, sound plays (Settings > Test sound).")
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] == "status":
+        return status()
+    if a[0] == "test":
+        return test(int(a[1]) if len(a) > 1 else 20)
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

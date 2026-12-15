@@ -1,0 +1,12 @@
+[Unit]
+Description=Set the clock from GPS when there is a fix (gpsd)
+After=gpsd.service
+Wants=gpsd.service
+
+[Service]
+ExecStart=/usr/local/sbin/n564-gps-time
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

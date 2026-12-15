@@ -10,6 +10,80 @@ index 486d6ce00..4f94499fb 100644
  	qcom-msm8909-lenovo-lxf-p5100.dtb \
  	qcom-msm8909-nokia-leo.dtb \
  	qcom-msm8909-nokia-sparkler.dtb \
+diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-audio.dtsi b/arch/arm/boot/dts/qcom/qcom-msm8909-audio.dtsi
+new file mode 100644
+index 000000000..cc70bfee6
+--- /dev/null
++++ b/arch/arm/boot/dts/qcom/qcom-msm8909-audio.dtsi
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MSM8909 LPASS (LPAIF, driven directly by the CPU as on APQ8016, no DSP) and
++ * the internal digital codec, which feeds the PM8916 analog codec over PDM.
++ * Same blocks and addresses as MSM8916.
++ */
++
++#include <dt-bindings/clock/qcom,gcc-msm8909.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/sound/qcom,lpass.h>
++
++&soc {
++	sound: sound@7702000 {
++		compatible = "qcom,apq8016-sbc-sndcard";
++		reg = <0x07702000 0x4>, <0x07702004 0x4>;
++		reg-names = "mic-iomux", "spkr-iomux";
++		status = "disabled";
++	};
++
++	lpass: audio-controller@7708000 {
++		compatible = "qcom,apq8016-lpass-cpu";
++		reg = <0x07708000 0x10000>;
++		reg-names = "lpass-lpaif";
++		interrupts = <GIC_SPI 160 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "lpass-irq-lpaif";
++		/* SEC_I2S_CLK drives Tertiary MI2S; Primary/Secondary use PRI_I2S_CLK */
++		clocks = <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_CLK>,
++			 <&gcc GCC_ULTAUDIO_LPAIF_PRI_I2S_CLK>,
++			 <&gcc GCC_ULTAUDIO_LPAIF_PRI_I2S_CLK>,
++			 <&gcc GCC_ULTAUDIO_LPAIF_SEC_I2S_CLK>,
++			 <&gcc GCC_ULTAUDIO_LPAIF_AUX_I2S_CLK>,
++			 <&gcc GCC_ULTAUDIO_PCNOC_MPORT_CLK>,
++			 <&gcc GCC_ULTAUDIO_PCNOC_SWAY_CLK>;
++		clock-names = "ahbix-clk", "mi2s-bit-clk0", "mi2s-bit-clk1",
++			      "mi2s-bit-clk2", "mi2s-bit-clk3",
++			      "pcnoc-mport-clk", "pcnoc-sway-clk";
++		#sound-dai-cells = <1>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++	};
++
++	lpass_codec: audio-codec@771c000 {
++		compatible = "qcom,msm8916-wcd-digital-codec";
++		reg = <0x0771c000 0x400>;
++		clocks = <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_CLK>,
++			 <&gcc GCC_CODEC_DIGCODEC_CLK>;
++		clock-names = "ahbix-clk", "mclk";
++		#sound-dai-cells = <1>;
++		status = "disabled";
++	};
++};
++
++&tlmm {
++	cdc_pdm_default: cdc-pdm-default-state {
++		pins = "gpio59", "gpio60", "gpio61", "gpio62", "gpio63", "gpio64";
++		function = "cdc_pdm0";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	cdc_pdm_sleep: cdc-pdm-sleep-state {
++		pins = "gpio59", "gpio60", "gpio61", "gpio62", "gpio63", "gpio64";
++		function = "cdc_pdm0";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++};
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-camera.dtsi b/arch/arm/boot/dts/qcom/qcom-msm8909-camera.dtsi
 new file mode 100644
 index 000000000..a0b75b806
@@ -200,10 +274,10 @@ index 000000000..cd5e4c3e4
 +};
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-mitac-n564.dts b/arch/arm/boot/dts/qcom/qcom-msm8909-mitac-n564.dts
 new file mode 100644
-index 000000000..f78c66dcf
+index 000000000..e91ac75c3
 --- /dev/null
 +++ b/arch/arm/boot/dts/qcom/qcom-msm8909-mitac-n564.dts
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,764 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MiTAC N564 / Mio "chiron" rugged fleet tablet (MioWORK F740 family)
@@ -219,12 +293,16 @@ index 000000000..f78c66dcf
 +#include "qcom-msm8909-pm8916.dtsi"
 +#include "qcom-msm8909-gpu.dtsi"
 +#include "qcom-msm8909-camera.dtsi"
++#include "qcom-msm8909-audio.dtsi"
 +
 +#include <dt-bindings/gpio/gpio.h>
 +#include <dt-bindings/input/input.h>
 +#include <dt-bindings/interrupt-controller/irq.h>
 +#include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
 +#include <dt-bindings/soc/qcom,memshare.h>
++#include <dt-bindings/soc/qcom,apr.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
 +
 +/ {
 +	model = "MiTAC N564 (Mio chiron)";
@@ -235,6 +313,18 @@ index 000000000..f78c66dcf
 +	qcom,msm-id = <245 0 258 0 265 0 275 0>;
 +	qcom,pmic-id = <0x1000b 0 0 0>;
 +	qcom,board-id = <0x2060b 11>;
++
++	sd_vdd: regulator-sd-vdd {
++		compatible = "regulator-fixed";
++		regulator-name = "sd_vdd";
++		regulator-min-microvolt = <2950000>;
++		regulator-max-microvolt = <2950000>;
++		gpio = <&tlmm 70 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <5000>;
++		pinctrl-0 = <&sd_vdd_default>;
++		pinctrl-names = "default";
++	};
 +
 +	aliases {
 +		mmc0 = &sdhc_1; /* eMMC */
@@ -425,6 +515,33 @@ index 000000000..f78c66dcf
 +		pinctrl-0 = <&als_irq_default>;
 +		pinctrl-names = "default";
 +	};
++
++	/*
++	 * Bosch BMA253 accelerometer (chip id 0xfa). INT1 is GPIO 96; the stock
++	 * DT also routes INT2 to GPIO 65, which is the panel's VDD enable here,
++	 * so INT2 is left unused. The AK09911 magnetometer the stock DT lists
++	 * at 0x0c is not fitted on these units (no answer with its reset
++	 * released). Mount matrix measured on the device: flat and screen up
++	 * reads z = -1 g, and held upright in portrait gravity falls on -y, and
++	 * landscape confirms x is reversed too: x and y point opposite the
++	 * screen's, z points into the screen (checked in all four positions).
++	 */
++	accelerometer@18 {
++		compatible = "bosch,bma253";
++		reg = <0x18>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <96 IRQ_TYPE_EDGE_RISING>;
++		pinctrl-0 = <&accel_int1_default>;
++		pinctrl-names = "default";
++		vdd-supply = <&pm8916_l5>;
++		vddio-supply = <&pm8916_l6>;
++		/*
++		 * Measured mount matrix: "-1","0","0", "0","-1","0", "0","0","-1".
++		 * Boot images with this property (v15-v18) reset the SoC during
++		 * boot without a log, so it is left out; n564-autorotate applies
++		 * the matrix in userspace.
++		 */
++	};
 +};
 +
 +/* Charger + fuel gauge bus (downstream i2c-4) */
@@ -606,8 +723,14 @@ index 000000000..f78c66dcf
 +	status = "okay";
 +};
 +
++/*
++ * SD card: as in the stock DT, the card's VDD comes from a load switch on
++ * GPIO 70 ("sdhci_power", power-gpios), not from L11, and card detect on
++ * GPIO 38 is active high.
++ */
 +&sdhc_2 {
-+	cd-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
++	cd-gpios = <&tlmm 38 GPIO_ACTIVE_HIGH>;
++	vmmc-supply = <&sd_vdd>;
 +
 +	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_default>;
 +	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_default>;
@@ -639,6 +762,20 @@ index 000000000..f78c66dcf
 +&tlmm {
 +	backlight_en_default: backlight-en-default-state {
 +		pins = "gpio82";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	sd_vdd_default: sd-vdd-default-state {
++		pins = "gpio70";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	accel_int1_default: accel-int1-default-state {
++		pins = "gpio96";
 +		function = "gpio";
 +		drive-strength = <2>;
 +		bias-disable;
@@ -723,6 +860,188 @@ index 000000000..f78c66dcf
 +		};
 +	};
 +};
++
++/*
++ * Audio through the modem's QDSP6 (as on MSM8916 phones): on MSM8909 the
++ * LPASS audio interface belongs to the DSP in the modem firmware, and driving
++ * it directly from Linux (APQ8016 SBC style, boot v18/v19) reset the SoC at
++ * random points. Linux talks to the DSP over APR; the internal digital codec
++ * and the PM8916 analog codec stay under Linux. GPIO 4 ("vdd_spkdrv", pulled
++ * up in the stock DT) powers the speaker driver.
++ */
++&mpss {
++	smd-edge {
++		apr: apr {
++			compatible = "qcom,apr-v2";
++			qcom,smd-channels = "apr_audio_svc";
++			qcom,domain = <APR_DOMAIN_ADSP>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			service@3 {
++				compatible = "qcom,q6core";
++				reg = <APR_SVC_ADSP_CORE>;
++			};
++
++			service@4 {
++				compatible = "qcom,q6afe";
++				reg = <APR_SVC_AFE>;
++
++				q6afedai: dais {
++					compatible = "qcom,q6afe-dais";
++					#address-cells = <1>;
++					#size-cells = <0>;
++					#sound-dai-cells = <1>;
++
++					dai@16 {
++						reg = <PRIMARY_MI2S_RX>;
++						qcom,sd-lines = <0 1>;
++					};
++					dai@20 {
++						reg = <TERTIARY_MI2S_TX>;
++						qcom,sd-lines = <0 1>;
++					};
++				};
++			};
++
++			service@7 {
++				compatible = "qcom,q6asm";
++				reg = <APR_SVC_ASM>;
++
++				q6asmdai: dais {
++					compatible = "qcom,q6asm-dais";
++					#address-cells = <1>;
++					#size-cells = <0>;
++					#sound-dai-cells = <1>;
++
++					dai@0 {
++						reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
++						direction = <Q6ASM_DAI_RX>;
++					};
++					dai@1 {
++						reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
++						direction = <Q6ASM_DAI_TX>;
++					};
++				};
++			};
++
++			service@8 {
++				compatible = "qcom,q6adm";
++				reg = <APR_SVC_ADM>;
++
++				q6routing: routing {
++					compatible = "qcom,q6adm-routing";
++					#sound-dai-cells = <0>;
++				};
++			};
++		};
++	};
++};
++
++&lpass {
++	status = "reserved";	/* owned by the modem's QDSP6 */
++};
++
++/*
++ * The DSP does not switch on LPASS's bus clocks itself on MSM8909 (modem
++ * crash "AHB Bus hang is detected" on its first LPASS access); the stock
++ * kernel kept them on. (Needs the ULTAUDIO clocks in gcc-msm8909, added in
++ * kernel build #15: before that they were silently dummy clocks.) n564-lpass-clocks (kernel/n564-lpass-clocks in
++ * n564-linux) holds them on.
++ */
++&soc {
++	lpass-clock-keeper {
++		compatible = "mitac,n564-lpass-clocks";
++		clocks = <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_CLK>,
++			 <&gcc GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_LPM_CLK>,
++			 <&gcc GCC_ULTAUDIO_PCNOC_MPORT_CLK>,
++			 <&gcc GCC_ULTAUDIO_PCNOC_SWAY_CLK>,
++			 <&gcc GCC_ULTAUDIO_AVSYNC_XO_CLK>,
++			 <&gcc GCC_ULTAUDIO_STC_XO_CLK>;
++		clock-names = "ahbfabric-ixfabric", "ahbfabric-ixfabric-lpm",
++			      "pcnoc-mport", "pcnoc-sway", "avsync-xo", "stc-xo";
++		assigned-clocks = <&gcc ULTAUDIO_AHBFABRIC_CLK_SRC>,
++				  <&gcc ULTAUDIO_XO_CLK_SRC>;
++		assigned-clock-rates = <66670000>, <19200000>;
++	};
++};
++
++&lpass_codec {
++	status = "okay";
++};
++
++&pm8916_codec {
++	status = "okay";
++	vdd-cdc-io-supply = <&pm8916_l5>;
++	vdd-cdc-tx-rx-cx-supply = <&pm8916_l5>;
++	vdd-micbias-supply = <&pm8916_l13>;
++	qcom,mbhc-vthreshold-low = <75 150 237 450 500>;
++	qcom,mbhc-vthreshold-high = <75 150 237 450 500>;
++	qcom,hphl-jack-type-normally-open;
++};
++
++&sound {
++	compatible = "qcom,msm8916-qdsp6-sndcard";
++	status = "okay";
++	model = "N564";
++	pinctrl-0 = <&cdc_pdm_default &spk_drv_default>;
++	pinctrl-1 = <&cdc_pdm_sleep &spk_drv_default>;
++	pinctrl-names = "default", "sleep";
++	audio-routing =
++		"AMIC1", "MIC BIAS External1",
++		"AMIC2", "MIC BIAS Internal2",
++		"AMIC3", "MIC BIAS External1";
++
++	frontend0-dai-link {
++		link-name = "MultiMedia1";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
++		};
++	};
++
++	frontend1-dai-link {
++		link-name = "MultiMedia2";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++		};
++	};
++
++	backend0-dai-link {
++		link-name = "Primary MI2S";
++		cpu {
++			sound-dai = <&q6afedai PRIMARY_MI2S_RX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&lpass_codec 0>, <&pm8916_codec 0>;
++		};
++	};
++
++	backend1-dai-link {
++		link-name = "Tertiary MI2S";
++		cpu {
++			sound-dai = <&q6afedai TERTIARY_MI2S_TX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&lpass_codec 1>, <&pm8916_codec 1>;
++		};
++	};
++};
++
++&tlmm {
++	spk_drv_default: spk-drv-default-state {
++		pins = "gpio4";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++};
++
 diff --git a/arch/arm/boot/dts/qcom/qcom-msm8909-pm8916.dtsi b/arch/arm/boot/dts/qcom/qcom-msm8909-pm8916.dtsi
 new file mode 100644
 index 000000000..e728968ff
@@ -878,7 +1197,7 @@ index 000000000..e728968ff
 +	};
 +};
 diff --git a/drivers/clk/qcom/gcc-msm8909.c b/drivers/clk/qcom/gcc-msm8909.c
-index cc36e81bc..a8f639371 100644
+index cc36e81bc..ea5d62eae 100644
 --- a/drivers/clk/qcom/gcc-msm8909.c
 +++ b/drivers/clk/qcom/gcc-msm8909.c
 @@ -740,6 +740,7 @@ static const struct clk_parent_data gcc_mclk_data[] = {
@@ -889,6 +1208,169 @@ index cc36e81bc..a8f639371 100644
  	F(24000000, P_GPLL2, 1, 1, 33),
  	F(66667000, P_GPLL0, 12, 0, 0),
  	{ }
+@@ -2444,6 +2445,12 @@ static struct gdsc mdss_gdsc = {
+ 		.name = "mdss_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_OFF_ON,
++	/*
++	 * Boards that show the bootloader's framebuffer (simple-framebuffer,
++	 * no MDP driver) cannot set the display up again: genpd must not power
++	 * MDSS off during system suspend, or the screen stays black on resume.
++	 */
++	.flags = ALWAYS_ON,
+ };
+ 
+ static struct gdsc oxili_gdsc = {
+@@ -2487,7 +2494,149 @@ static struct gdsc vfe_gdsc = {
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
++
++/*
++ * Audio (ULTAUDIO / LPASS bus and digital codec) clocks. Register layout as
++ * on MSM8916 (all clocks the two drivers share sit at the same offsets).
++ * The modem's QDSP6 needs the LPASS bus clocks running; without them its
++ * first LPASS access ends in an AHB bus hang.
++ */
++static const struct parent_map gcc_xo_gpll0_sleep_map[] = {
++	{ P_XO, 0 },
++	{ P_GPLL0, 1 },
++	{ P_SLEEP_CLK, 6 },
++};
++
++static const struct clk_parent_data gcc_xo_gpll0_sleep_data[] = {
++	{ .index = DT_XO },
++	{ .hw = &gpll0.clkr.hw },
++	{ .index = DT_SLEEP_CLK },
++};
++
++static const struct parent_map gcc_xo_sleep_map[] = {
++	{ P_XO, 0 },
++	{ P_SLEEP_CLK, 6 },
++};
++
++static const struct clk_parent_data gcc_xo_sleep_data[] = {
++	{ .index = DT_XO },
++	{ .index = DT_SLEEP_CLK },
++};
++
++static const struct parent_map gcc_xo_gpll1_sleep_map[] = {
++	{ P_XO, 0 },
++	{ P_GPLL1, 1 },
++	{ P_SLEEP_CLK, 6 },
++};
++
++static const struct clk_parent_data gcc_xo_gpll1_sleep_data[] = {
++	{ .index = DT_XO },
++	{ .hw = &gpll1_vote.hw },
++	{ .index = DT_SLEEP_CLK },
++};
++
++static const struct freq_tbl ftbl_ultaudio_ahbfabric_clk_src[] = {
++	F(3200000, P_XO, 6, 0, 0),
++	F(6400000, P_XO, 3, 0, 0),
++	F(9600000, P_XO, 2, 0, 0),
++	F(19200000, P_XO, 1, 0, 0),
++	F(40000000, P_GPLL0, 10, 1, 2),
++	F(66670000, P_GPLL0, 12, 0, 0),
++	F(80000000, P_GPLL0, 10, 0, 0),
++	F(100000000, P_GPLL0, 8, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 ultaudio_ahbfabric_clk_src = {
++	.cmd_rcgr = 0x1c010,
++	.hid_width = 5,
++	.mnd_width = 8,
++	.parent_map = gcc_xo_gpll0_sleep_map,
++	.freq_tbl = ftbl_ultaudio_ahbfabric_clk_src,
++	.clkr.hw.init = &(struct clk_init_data) {
++		.name = "ultaudio_ahbfabric_clk_src",
++		.parent_data = gcc_xo_gpll0_sleep_data,
++		.num_parents = ARRAY_SIZE(gcc_xo_gpll0_sleep_data),
++		.ops = &clk_rcg2_ops,
++	},
++};
++
++static const struct freq_tbl ftbl_ultaudio_xo_clk_src[] = {
++	F(19200000, P_XO, 1, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 ultaudio_xo_clk_src = {
++	.cmd_rcgr = 0x1c034,
++	.hid_width = 5,
++	.parent_map = gcc_xo_sleep_map,
++	.freq_tbl = ftbl_ultaudio_xo_clk_src,
++	.clkr.hw.init = &(struct clk_init_data) {
++		.name = "ultaudio_xo_clk_src",
++		.parent_data = gcc_xo_sleep_data,
++		.num_parents = ARRAY_SIZE(gcc_xo_sleep_data),
++		.ops = &clk_rcg2_ops,
++	},
++};
++
++static const struct freq_tbl ftbl_codec_digcodec_clk_src[] = {
++	F(9600000, P_XO, 2, 0, 0),
++	F(12288000, P_XO, 1, 16, 25),
++	F(19200000, P_XO, 1, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 codec_digcodec_clk_src = {
++	.cmd_rcgr = 0x1c09c,
++	.mnd_width = 8,
++	.hid_width = 5,
++	.parent_map = gcc_xo_gpll1_sleep_map,
++	.freq_tbl = ftbl_codec_digcodec_clk_src,
++	.clkr.hw.init = &(struct clk_init_data) {
++		.name = "codec_digcodec_clk_src",
++		.parent_data = gcc_xo_gpll1_sleep_data,
++		.num_parents = ARRAY_SIZE(gcc_xo_gpll1_sleep_data),
++		.ops = &clk_rcg2_ops,
++	},
++};
++
++#define N564_AUDIO_BRANCH(_name, _reg, _parent)				\
++static struct clk_branch _name = {					\
++	.halt_reg = _reg,						\
++	.clkr = {							\
++		.enable_reg = _reg,					\
++		.enable_mask = BIT(0),					\
++		.hw.init = &(struct clk_init_data) {			\
++			.name = #_name,					\
++			.parent_hws = (const struct clk_hw*[]) {	\
++				&_parent.clkr.hw,			\
++			},						\
++			.num_parents = 1,				\
++			.flags = CLK_SET_RATE_PARENT,			\
++			.ops = &clk_branch2_ops,			\
++		},							\
++	},								\
++}
++
++N564_AUDIO_BRANCH(gcc_ultaudio_ahbfabric_ixfabric_clk, 0x1c028, ultaudio_ahbfabric_clk_src);
++N564_AUDIO_BRANCH(gcc_ultaudio_ahbfabric_ixfabric_lpm_clk, 0x1c024, ultaudio_ahbfabric_clk_src);
++N564_AUDIO_BRANCH(gcc_ultaudio_avsync_xo_clk, 0x1c04c, ultaudio_xo_clk_src);
++N564_AUDIO_BRANCH(gcc_ultaudio_stc_xo_clk, 0x1c050, ultaudio_xo_clk_src);
++N564_AUDIO_BRANCH(gcc_codec_digcodec_clk, 0x1c0b0, codec_digcodec_clk_src);
++N564_AUDIO_BRANCH(gcc_ultaudio_pcnoc_mport_clk, 0x1c000, pcnoc_bfdcd_clk_src);
++N564_AUDIO_BRANCH(gcc_ultaudio_pcnoc_sway_clk, 0x1c004, pcnoc_bfdcd_clk_src);
++
+ static struct clk_regmap *gcc_msm8909_clocks[] = {
++	[ULTAUDIO_AHBFABRIC_CLK_SRC] = &ultaudio_ahbfabric_clk_src.clkr,
++	[ULTAUDIO_XO_CLK_SRC] = &ultaudio_xo_clk_src.clkr,
++	[CODEC_DIGCODEC_CLK_SRC] = &codec_digcodec_clk_src.clkr,
++	[GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_CLK] = &gcc_ultaudio_ahbfabric_ixfabric_clk.clkr,
++	[GCC_ULTAUDIO_AHBFABRIC_IXFABRIC_LPM_CLK] = &gcc_ultaudio_ahbfabric_ixfabric_lpm_clk.clkr,
++	[GCC_ULTAUDIO_AVSYNC_XO_CLK] = &gcc_ultaudio_avsync_xo_clk.clkr,
++	[GCC_ULTAUDIO_STC_XO_CLK] = &gcc_ultaudio_stc_xo_clk.clkr,
++	[GCC_CODEC_DIGCODEC_CLK] = &gcc_codec_digcodec_clk.clkr,
++	[GCC_ULTAUDIO_PCNOC_MPORT_CLK] = &gcc_ultaudio_pcnoc_mport_clk.clkr,
++	[GCC_ULTAUDIO_PCNOC_SWAY_CLK] = &gcc_ultaudio_pcnoc_sway_clk.clkr,
+ 	[GPLL0_EARLY] = &gpll0_early.clkr,
+ 	[GPLL0] = &gpll0.clkr,
+ 	[GPLL1] = &gpll1.clkr,
 diff --git a/drivers/gpu/drm/msm/adreno/a3xx_catalog.c b/drivers/gpu/drm/msm/adreno/a3xx_catalog.c
 index 6ae8716fc..30a537f22 100644
 --- a/drivers/gpu/drm/msm/adreno/a3xx_catalog.c

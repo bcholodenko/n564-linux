@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Give the N564's Bluetooth (WCN36xx via btqcomsmd) its factory address.
+
+Linux cannot read the address from the chip, so hci0 stays "unconfigured"
+until it gets one. Android kept it in the persist partition as /.bt_nv.bin:
+01 01 06 + the 6 address bytes in reverse order (prefix 00:22:4D = MiTAC).
+But MiTAC wrote the same default (00:22:4D:F0:DC:FC) on every unit, so the
+last three bytes are made from the tablet's serial number (bootloader's
+androidboot.serialno), keeping MiTAC's prefix: unique and stable per tablet.
+
+The address is set with the kernel's Bluetooth management interface (the
+same Set Public Address command btmgmt sends; btmgmt itself hangs without a
+terminal, so it is not used here).
+"""
+import ctypes
+import os
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+PERSIST = "/dev/disk/by-partlabel/persist"
+AF_BLUETOOTH, BTPROTO_HCI = 31, 1
+HCI_DEV_NONE, HCI_CHANNEL_CONTROL = 0xFFFF, 3
+OP_SET_PUBLIC_ADDRESS = 0x0039
+EV_CMD_COMPLETE, EV_CMD_STATUS = 0x0001, 0x0002
+STATUS = {0x00: "success", 0x0C: "busy", 0x0D: "invalid parameters", 0x11: "invalid index",
+          0x0B: "rejected", 0x0F: "not supported", 0x14: "permission denied"}
+
+
+def wait_for_hci0(limit=60):
+    for _ in range(limit):
+        if os.path.exists("/sys/class/bluetooth/hci0"):
+            return True
+        time.sleep(1)
+    return False
+
+
+def factory_address():
+    raw = subprocess.run(["debugfs", "-R", "cat /.bt_nv.bin", PERSIST],
+                         capture_output=True, timeout=20).stdout
+    if len(raw) < 9 or raw[:3] != b"\x01\x01\x06":
+        sys.exit("unexpected .bt_nv.bin: %s" % raw.hex(" "))
+    return raw[3:9]                    # little-endian, as the kernel wants it
+
+
+def serial_number():
+    try:
+        for arg in open("/proc/cmdline").read().split():
+            if arg.startswith("androidboot.serialno="):
+                v = arg.split("=", 1)[1]
+                if v.isdigit() and int(v):
+                    return int(v)
+    except OSError:
+        pass
+    return None
+
+
+def tablet_address(le):
+    """le: factory address bytes (little-endian). Keep the 3-byte prefix,
+    take the rest from the serial number."""
+    sn = serial_number()
+    if sn is None:
+        return le
+    low = sn & 0xFFFFFF
+    return bytes([low & 0xFF, (low >> 8) & 0xFF, (low >> 16) & 0xFF]) + le[3:6]
+
+
+def set_public_address(index, le_addr):
+    s = socket.socket(AF_BLUETOOTH, socket.SOCK_RAW | socket.SOCK_CLOEXEC, BTPROTO_HCI)
+    try:
+        sa = struct.pack("<HHH", AF_BLUETOOTH, HCI_DEV_NONE, HCI_CHANNEL_CONTROL)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.bind(s.fileno(), sa, len(sa)) != 0:
+            e = ctypes.get_errno()
+            sys.exit("cannot open the Bluetooth management socket: %s" % os.strerror(e))
+        s.send(struct.pack("<HHH", OP_SET_PUBLIC_ADDRESS, index, 6) + le_addr)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            r, _, _ = select.select([s], [], [], max(0, deadline - time.time()))
+            if not r:
+                break
+            pkt = s.recv(1024)
+            if len(pkt) < 9:
+                continue
+            ev, idx, _ = struct.unpack_from("<HHH", pkt)
+            if ev in (EV_CMD_COMPLETE, EV_CMD_STATUS) and idx == index:
+                op, status = struct.unpack_from("<HB", pkt, 6)
+                if op == OP_SET_PUBLIC_ADDRESS:
+                    return status
+        return None
+    finally:
+        s.close()
+
+
+def main():
+    if not wait_for_hci0():
+        sys.exit("no hci0")
+    le = tablet_address(factory_address())
+    bd = ":".join("%02X" % b for b in reversed(le))
+    status = set_public_address(0, le)
+    if status == 0:
+        print("Bluetooth address set to %s" % bd)
+    elif status is None:
+        sys.exit("no answer from the kernel when setting %s" % bd)
+    else:
+        print("address %s not set: %s (already configured?)" % (bd, STATUS.get(status, hex(status))))
+
+
+if __name__ == "__main__":
+    main()

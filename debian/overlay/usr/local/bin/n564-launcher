@@ -1,0 +1,2092 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-launcher: touch home screen for the MiTAC N564 sway desktop.
+
+Big app tiles, volume and brightness sliders, Wi-Fi / rotation / keyboard /
+power buttons, and the open windows (tap to switch, x to close). It starts
+with sway, full screen on its own workspace ("home"); apps open on workspace
+1. The Apps button in the top bar and the volume-down key bring it back.
+
+  n564-launcher                 start, or bring the running one to the front
+  n564-launcher --windowed WxH  run in a normal window (testing)
+  n564-launcher --demo --screenshot out.png [--size WxH]
+                                draw one frame with made-up data and exit
+
+Long-press a tile to pin it to the top or hide it. Settings are kept in
+~/.config/n564-launcher.json.
+"""
+import argparse
+import colorsys
+import datetime
+import configparser
+import glob
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDFILE = os.path.join(RUN, "n564-launcher.pid")
+CONFIG = os.path.expanduser("~/.config/n564-launcher.json")
+ROT_LOCK = os.path.join(RUN, "n564-rotation.lock")
+BL_MANUAL = os.path.join(RUN, "n564-backlight.manual")
+TITLE = "Apps"
+USER_SETTINGS = os.path.expanduser("~/.config/n564-settings.json")   # shared with n564-idle
+HELPER = "/usr/local/sbin/n564-settings-helper"
+LOWPOWER_FLAG = "/var/lib/n564/lowpower"
+LOWPOWER_BRIGHT = 0.3
+SCREEN_OFF = [("30 S", 30), ("1 MIN", 60), ("2 MIN", 120), ("5 MIN", 300), ("10 MIN", 600), ("NEVER", 0)]
+HOME_WS = "home"        # the launcher's own workspace, fullscreen
+APP_WS = "1"            # where apps open
+
+# Default pins, in order, for whichever of these are installed.
+DEFAULT_PINS = ["n564-nav", "n564-camera", "org.codeberg.dnkl.foot", "foot", "pcmanfm",
+                "firefox-esr", "firefox", "chromium", "vlc", "kiwix", "n564-wifi"]
+# Hidden unless the user unhides them (duplicates and helpers).
+DEFAULT_HIDDEN = ["org.codeberg.dnkl.footclient", "org.codeberg.dnkl.foot-server",
+                  "footclient", "foot-server", "pcmanfm-desktop-pref",
+                  "n564-rotation-lock", "wofi", "debian-xterm", "debian-uxterm",
+                  "display-im6.q16", "n564-photo", "nm-connection-editor", "org.pulseaudio.pavucontrol"]
+
+BG = (9, 11, 14)
+PANEL = (15, 19, 24)
+PANEL_HI = (30, 38, 46)
+LINE = (46, 54, 62)
+TEXT = (232, 237, 242)
+DIM = (128, 138, 148)
+ACCENT = (86, 240, 160)
+WARN = (255, 176, 32)
+ALERT = (255, 76, 76)
+
+FONT_FILES = {
+    "sans": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-Medium.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexSansCondensed-Medium.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+    "bold": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-SemiBold.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexSansCondensed-SemiBold.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
+    "mono": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexMono-Medium.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexMono-Medium.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
+}
+
+ICON_DIRS = [f"/usr/local/share/icons/hicolor/{size}/apps"
+             for size in ("256x256", "128x128", "64x64", "48x48", "scalable")]
+for theme in ("hicolor", "Adwaita", "AdwaitaLegacy", "breeze", "Papirus"):
+    for size in ("256x256", "192x192", "128x128", "96x96", "64x64", "48x48", "scalable"):
+        for cat in ("apps", "categories", "devices", "places", "legacy", "status"):
+            ICON_DIRS.append(f"/usr/share/icons/{theme}/{size}/{cat}")
+ICON_DIRS += ["/usr/share/pixmaps", "/usr/local/share/icons", "/usr/local/share/pixmaps"]
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def can_suspend():
+    return "freeze" in read("/sys/power/state")
+
+
+def run(cmd, timeout=2.0):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def spawn(cmd):
+    """Start a program detached from the launcher."""
+    try:
+        subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+def swaymsg(cmd):
+    return run(["swaymsg", cmd], 2.0)
+
+
+def place_self(pid, tries=50):
+    """Move our window to its own workspace and make it full screen there."""
+    for _ in range(tries):
+        if any(True for _ in _cons_with_pid(pid)):
+            swaymsg(f"[pid={pid}] move container to workspace {HOME_WS}")
+            swaymsg(f"workspace {HOME_WS}")
+            swaymsg(f"[pid={pid}] fullscreen enable")
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _cons_with_pid(pid):
+    try:
+        tree = json.loads(run(["swaymsg", "-t", "get_tree", "-r"], 2.0))
+    except ValueError:
+        return
+    stack = [tree]
+    while stack:
+        n = stack.pop()
+        if n.get("pid") == pid:
+            yield n
+        stack.extend(n.get("nodes", []) + n.get("floating_nodes", []))
+
+
+class SwayWatcher(threading.Thread):
+    """Follow sway's window events so the screen never shows an empty desktop:
+    a window opened while the home screen is in front goes straight to the app
+    workspace (it would otherwise open hidden behind us), and closing the last
+    app comes back home at once."""
+
+    def __init__(self, launcher):
+        super().__init__(daemon=True)
+        self.l = launcher
+        self.pid = os.getpid()
+        self.alive = False
+
+    def run(self):
+        while True:
+            try:
+                p = subprocess.Popen(["swaymsg", "-r", "-m", "-t", "subscribe", '["window"]'],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            except OSError:
+                return
+            self.alive = True
+            for line in p.stdout:
+                try:
+                    self.event(json.loads(line))
+                except (ValueError, KeyError, TypeError):
+                    continue
+            self.alive = False
+            time.sleep(2)
+
+    def event(self, ev):
+        c = ev.get("container") or {}
+        if c.get("pid") == self.pid:
+            return
+        change = ev.get("change")
+        if change == "new" and self.l.focused:
+            # new windows open on the focused workspace: ours, behind the home screen
+            cid = c["id"]
+            swaymsg(f"[con_id={cid}] move container to workspace {APP_WS}; "
+                    f"workspace {APP_WS}; [con_id={cid}] focus")
+            self.l.t_fast = 0
+        elif change == "close" and not self.l.focused:
+            if not sway_windows(self.pid):
+                swaymsg(f"workspace {HOME_WS}")
+
+
+# ---- single instance ------------------------------------------------------
+
+def running_pid():
+    try:
+        pid = int(open(PIDFILE).read().strip())
+        if pid != os.getpid() and b"n564-launcher" in open(f"/proc/{pid}/cmdline", "rb").read():
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+# ---- desktop entries -------------------------------------------------------
+
+FIELD_CODES = re.compile(r"%[fFuUdDnNickvm]")
+
+
+class App:
+    def __init__(self, did, name, exe, icon, terminal):
+        self.id, self.name, self.exec, self.icon, self.terminal = did, name, exe, icon, terminal
+
+    def command(self):
+        try:
+            argv = shlex.split(self.exec)
+        except ValueError:
+            argv = self.exec.split()
+        argv = [FIELD_CODES.sub("", a).replace("%%", "%") for a in argv]
+        argv = [a for a in argv if a]
+        if self.terminal:
+            argv = ["foot", "-e"] + argv
+        return argv
+
+
+def which(prog):
+    if os.path.isabs(prog):
+        return os.access(prog, os.X_OK)
+    return any(os.access(os.path.join(d, prog), os.X_OK)
+               for d in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(":"))
+
+
+def load_apps():
+    dirs = [os.path.expanduser("~/.local/share/applications"),
+            "/usr/local/share/applications", "/usr/share/applications"]
+    seen, apps = set(), []
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+            did = os.path.basename(path)[:-8]
+            if did in seen:
+                continue
+            seen.add(did)
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            cp.optionxform = str
+            try:
+                cp.read(path, encoding="utf-8")
+                e = cp["Desktop Entry"]
+            except (configparser.Error, KeyError, UnicodeDecodeError):
+                continue
+            yes = lambda k: e.get(k, "").strip().lower() == "true"
+            if e.get("Type", "Application") != "Application" or yes("NoDisplay") or yes("Hidden"):
+                continue
+            only = [x for x in e.get("OnlyShowIn", "").split(";") if x]
+            if only and not {"sway", "wlroots"} & {x.lower() for x in only}:
+                continue
+            if "sway" in e.get("NotShowIn", "").lower():
+                continue
+            if e.get("TryExec") and not which(e["TryExec"]):
+                continue
+            if not e.get("Exec") or not e.get("Name"):
+                continue
+            apps.append(App(did, e["Name"], e["Exec"], e.get("Icon", ""), yes("Terminal")))
+    apps.sort(key=lambda a: a.name.lower())
+    return apps
+
+
+# ---- system state ----------------------------------------------------------
+
+def battery():
+    for d in glob.glob("/sys/class/power_supply/*"):
+        try:
+            if open(d + "/type").read().strip() != "Battery":
+                continue
+            cap = int(open(d + "/capacity").read())
+            st = open(d + "/status").read().strip()
+            return cap, st in ("Charging", "Full")
+        except (OSError, ValueError):
+            continue
+    return None, False
+
+
+def sbin(prog):
+    """Full path of a tool in sbin (not on a normal user's PATH)."""
+    for d in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        if os.access(os.path.join(d, prog), os.X_OK):
+            return os.path.join(d, prog)
+    return prog
+
+
+def wifi_name():
+    out = run([sbin("iw"), "dev", "wlan0", "link"], 1.0)
+    m = re.search(r"SSID: (.+)", out)
+    if m:
+        return m.group(1).strip()
+    out = run([sbin("wpa_cli"), "-i", "wlan0", "status"], 1.0)
+    m = re.search(r"^ssid=(.+)$", out, re.M)
+    if m and "wpa_state=COMPLETED" in out:
+        return m.group(1).strip()
+    return None
+
+
+def volume_get():
+    out = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], 1.0)
+    m = re.search(r"Volume: ([\d.]+)", out)
+    if not m:
+        return None, False
+    return min(1.0, float(m.group(1))), "MUTED" in out
+
+
+def backlight_path():
+    b = sorted(glob.glob("/sys/class/backlight/*"))
+    return b[0] if b else None
+
+
+def brightness_get():
+    b = backlight_path()
+    try:
+        return int(open(b + "/brightness").read()) / int(open(b + "/max_brightness").read())
+    except (OSError, ValueError, TypeError, ZeroDivisionError):
+        return None
+
+
+def brightness_raw(frac):
+    try:
+        mx = int(open(backlight_path() + "/max_brightness").read())
+    except (OSError, ValueError, TypeError):
+        mx = 255
+    return max(8, int(round(frac * mx)))
+
+
+def brightness_set(frac):
+    b = backlight_path()
+    if not b:
+        return
+    v = brightness_raw(frac)
+    try:
+        with open(b + "/brightness", "w") as f:
+            f.write(str(v))
+    except OSError:
+        spawn(["n564-backlight", "set", str(v)])
+
+
+def sway_windows(own_pid):
+    out = run(["swaymsg", "-t", "get_tree", "-r"], 2.0)
+    try:
+        tree = json.loads(out)
+    except ValueError:
+        return []
+    wins = []
+
+    def walk(n):
+        if n.get("pid") and n.get("type") in ("con", "floating_con") and n.get("pid") != own_pid:
+            app = n.get("app_id") or (n.get("window_properties") or {}).get("class") or ""
+            wins.append({"id": n["id"], "name": n.get("name") or app or "window",
+                         "app": app, "focused": n.get("focused", False)})
+        for c in n.get("nodes", []) + n.get("floating_nodes", []):
+            walk(c)
+    walk(tree)
+    return wins
+
+
+
+# ---- icons ------------------------------------------------------------------
+# Vector icons drawn on a 4x surface (SS) and scaled down by the caller, so
+# every edge is anti-aliased. Coordinates: y down; angles counter-clockwise
+# from +x as seen on screen. u = half size.
+
+SS = 4
+SUN_YELLOW = (255, 204, 64)
+CLOUD = (205, 214, 224)
+RAIN_BLUE = (96, 170, 255)
+
+
+def _pt(cx, cy, r, a):
+    return (cx + math.cos(a) * r, cy - math.sin(a) * r)
+
+
+def _stroke(pg, surf, pts, w, color, closed=False):
+    """Thick polyline with round joints and caps."""
+    if len(pts) > 1:
+        pg.draw.lines(surf, color, closed, pts, max(1, int(w)))
+    for p in pts:
+        pg.draw.circle(surf, color, p, w / 2)
+
+
+def _arc(cx, cy, r, a0, a1, steps=48):
+    return [_pt(cx, cy, r, a0 + (a1 - a0) * i / steps) for i in range(steps + 1)]
+
+
+def _cloud(pg, surf, cx, cy, u, color):
+    for (dx, dy, r) in ((-0.42, 0.12, 0.36), (0.05, -0.12, 0.48), (0.46, 0.14, 0.34)):
+        pg.draw.circle(surf, color, (cx + dx * u, cy + dy * u), r * u)
+    pg.draw.rect(surf, color, (cx - 0.42 * u, cy + 0.12 * u, 0.88 * u, 0.36 * u))
+
+
+def draw_icon(pg, surf, kind, cx, cy, u, color):
+    w = u * 0.17
+    if kind == "speaker":
+        pg.draw.polygon(surf, color, [(cx - 0.85 * u, cy - 0.3 * u), (cx - 0.4 * u, cy - 0.3 * u),
+                                      (cx + 0.1 * u, cy - 0.78 * u), (cx + 0.1 * u, cy + 0.78 * u),
+                                      (cx - 0.4 * u, cy + 0.3 * u), (cx - 0.85 * u, cy + 0.3 * u)])
+        _stroke(pg, surf, _arc(cx + 0.1 * u, cy, 0.4 * u, -0.8, 0.8, 16), w * 0.8, color)
+        _stroke(pg, surf, _arc(cx + 0.1 * u, cy, 0.72 * u, -0.8, 0.8, 20), w * 0.8, color)
+    elif kind == "sun":
+        pg.draw.circle(surf, color, (cx, cy), 0.34 * u)
+        for i in range(8):
+            a = i * math.pi / 4
+            _stroke(pg, surf, [_pt(cx, cy, 0.56 * u, a), _pt(cx, cy, 0.86 * u, a)], w * 0.8, color)
+    elif kind == "wifi":
+        base = (cx, cy + 0.58 * u)
+        for r in (0.98, 0.66, 0.34):
+            _stroke(pg, surf, _arc(base[0], base[1], r * u, math.radians(48), math.radians(132), 24),
+                    w, color)
+        pg.draw.circle(surf, color, base, 0.13 * u)
+    elif kind == "rotate":
+        r = 0.66 * u
+        a_end = math.radians(35)
+        # 270 degrees clockwise from lower right round to upper right, gap on the right
+        _stroke(pg, surf, _arc(cx, cy, r, math.radians(305), a_end, 60), w, color)
+        # arrow head at the end of the clockwise arc, pointing along it
+        ex, ey = _pt(cx, cy, r, a_end)
+        tx, ty = math.sin(a_end), math.cos(a_end)          # clockwise tangent (screen)
+        nx, ny = math.cos(a_end), -math.sin(a_end)         # outward
+        h = 0.34 * u
+        pg.draw.polygon(surf, color, [(ex + tx * h, ey + ty * h),
+                                      (ex + nx * h * 0.75, ey + ny * h * 0.75),
+                                      (ex - nx * h * 0.75, ey - ny * h * 0.75)])
+    elif kind == "lock":
+        bw, bh = 1.15 * u, 0.82 * u
+        body = pg.Rect(0, 0, int(bw), int(bh))
+        body.midtop = (int(cx), int(cy - 0.05 * u))
+        pg.draw.rect(surf, color, body, border_radius=int(0.14 * u))
+        sx = 0.34 * u
+        top = cy - 0.42 * u
+        _stroke(pg, surf, [(cx - sx, cy - 0.02 * u), (cx - sx, top)] + _arc(cx, top, sx, math.pi, 0, 24)
+                + [(cx + sx, cy - 0.02 * u)], w, color)
+        pg.draw.circle(surf, (0, 0, 0, 0), (cx, cy + 0.3 * u), 0.1 * u)
+    elif kind == "gear":
+        pts = []
+        n = 8
+        for i in range(n):
+            a = i * 2 * math.pi / n
+            for da, r in ((-0.34, 0.70), (-0.19, 0.96), (0.19, 0.96), (0.34, 0.70)):
+                pts.append(_pt(cx, cy, r * u, a + da))
+        pg.draw.polygon(surf, color, pts)
+        pg.draw.circle(surf, color, (cx, cy), 0.72 * u)
+        pg.draw.circle(surf, (0, 0, 0, 0), (cx, cy), 0.3 * u)
+    elif kind == "power":
+        # ring with a gap at the top for the stroke
+        _stroke(pg, surf, _arc(cx, cy + 0.06 * u, 0.7 * u, math.radians(122), math.radians(418), 60), w, color)
+        _stroke(pg, surf, [(cx, cy - 0.9 * u), (cx, cy - 0.12 * u)], w, color)
+    elif kind == "keyboard":
+        body = pg.Rect(0, 0, int(1.8 * u), int(1.15 * u))
+        body.center = (int(cx), int(cy))
+        pg.draw.rect(surf, color, body, max(1, int(w * 0.8)), border_radius=int(0.16 * u))
+        for row in range(2):
+            for col in range(4):
+                x = body.left + body.width * (col + 0.7) / 4.4
+                y = body.top + body.height * (0.32 + row * 0.24)
+                pg.draw.circle(surf, color, (x, y), 0.08 * u)
+        _stroke(pg, surf, [(body.left + body.width * 0.3, body.bottom - body.height * 0.22),
+                           (body.right - body.width * 0.3, body.bottom - body.height * 0.22)], w * 0.8, color)
+    elif kind == "close":
+        d = 0.5 * u
+        _stroke(pg, surf, [(cx - d, cy - d), (cx + d, cy + d)], w, color)
+        _stroke(pg, surf, [(cx - d, cy + d), (cx + d, cy - d)], w, color)
+    # weather
+    elif kind == "wx-clear":
+        draw_icon(pg, surf, "sun", cx, cy, u, SUN_YELLOW)
+    elif kind == "wx-night":
+        pg.draw.circle(surf, CLOUD, (cx, cy), 0.62 * u)
+        pg.draw.circle(surf, (0, 0, 0, 0), (cx + 0.32 * u, cy - 0.22 * u), 0.52 * u)
+    elif kind == "wx-partly":
+        draw_icon(pg, surf, "sun", cx - 0.3 * u, cy - 0.3 * u, 0.65 * u, SUN_YELLOW)
+        _cloud(pg, surf, cx + 0.12 * u, cy + 0.2 * u, 0.78 * u, CLOUD)
+    elif kind == "wx-cloud":
+        _cloud(pg, surf, cx, cy, 0.95 * u, CLOUD)
+    elif kind == "wx-fog":
+        for i, dy in enumerate((-0.45, 0.0, 0.45)):
+            off = 0.15 * u if i == 1 else 0
+            _stroke(pg, surf, [(cx - 0.8 * u + off, cy + dy * u), (cx + 0.8 * u - off, cy + dy * u)], w, CLOUD)
+    elif kind in ("wx-rain", "wx-snow", "wx-storm"):
+        _cloud(pg, surf, cx, cy - 0.25 * u, 0.85 * u, CLOUD)
+        if kind == "wx-rain":
+            for dx in (-0.45, 0.0, 0.45):
+                _stroke(pg, surf, [(cx + dx * u, cy + 0.42 * u), (cx + (dx - 0.15) * u, cy + 0.85 * u)],
+                        w * 0.8, RAIN_BLUE)
+        elif kind == "wx-snow":
+            for dx, dy in ((-0.45, 0.55), (0.0, 0.8), (0.45, 0.55)):
+                pg.draw.circle(surf, (255, 255, 255), (cx + dx * u, cy + dy * u), 0.11 * u)
+        else:
+            pg.draw.polygon(surf, SUN_YELLOW, [(cx + 0.1 * u, cy + 0.25 * u), (cx - 0.25 * u, cy + 0.68 * u),
+                                               (cx, cy + 0.68 * u), (cx - 0.15 * u, cy + 1.0 * u),
+                                               (cx + 0.3 * u, cy + 0.52 * u), (cx + 0.05 * u, cy + 0.52 * u)])
+
+
+# ---- weather ----------------------------------------------------------------
+
+WX_CACHE = os.path.expanduser("~/.cache/n564-launcher/weather.json")
+WX_EVERY = 1800          # s between weather downloads
+UA = "n564-launcher/1.0 (MiTAC N564 tablet; github n564-linux)"
+WMO = {0: ("Clear", "clear"), 1: ("Mainly clear", "clear"), 2: ("Partly cloudy", "partly"),
+       3: ("Overcast", "cloud"), 45: ("Fog", "fog"), 48: ("Freezing fog", "fog"),
+       51: ("Light drizzle", "rain"), 53: ("Drizzle", "rain"), 55: ("Heavy drizzle", "rain"),
+       56: ("Freezing drizzle", "rain"), 57: ("Freezing drizzle", "rain"),
+       61: ("Light rain", "rain"), 63: ("Rain", "rain"), 65: ("Heavy rain", "rain"),
+       66: ("Freezing rain", "rain"), 67: ("Freezing rain", "rain"),
+       71: ("Light snow", "snow"), 73: ("Snow", "snow"), 75: ("Heavy snow", "snow"),
+       77: ("Snow grains", "snow"), 80: ("Showers", "rain"), 81: ("Showers", "rain"),
+       82: ("Heavy showers", "rain"), 85: ("Snow showers", "snow"), 86: ("Snow showers", "snow"),
+       95: ("Thunderstorm", "storm"), 96: ("Thunderstorm, hail", "storm"),
+       99: ("Thunderstorm, hail", "storm")}
+
+
+def fmt_latlon(lat, lon):
+    return "%.4f° %s, %.4f° %s" % (abs(lat), "N" if lat >= 0 else "S", abs(lon), "E" if lon >= 0 else "W")
+
+
+def gps_fix_once(timeout=90):
+    """One position from gpsd, or None."""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 2947), timeout=5) as s:
+            s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+            s.settimeout(timeout)
+            end = time.monotonic() + timeout
+            for line in s.makefile("r", encoding="utf-8", errors="replace"):
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if m.get("class") == "TPV" and m.get("mode", 0) >= 2 and "lat" in m:
+                    return float(m["lat"]), float(m["lon"])
+                if time.monotonic() > end:
+                    break
+    except OSError:
+        pass
+    return None
+
+
+def place_offline(lat, lon):
+    """Nearest town or city in Navigator's offline place names."""
+    import sqlite3
+    files = []
+    for d in ("~/Maps", "/usr/local/share/n564-nav/maps"):
+        files += glob.glob(os.path.join(os.path.expanduser(d), "*.names.sqlite"))
+    best = None
+    k = math.cos(math.radians(lat))
+    for f in files:
+        try:
+            db = sqlite3.connect("file:%s?mode=ro" % f, uri=True)
+            rows = db.execute("SELECT name, lat, lon FROM names WHERE kind IN ('locality','city','town',"
+                              "'village','neighbourhood') AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+                              (lat - 0.3, lat + 0.3, lon - 0.4, lon + 0.4)).fetchall()
+            db.close()
+        except Exception:
+            continue
+        for name, la, lo in rows:
+            d = (la - lat) ** 2 + ((lo - lon) * k) ** 2
+            if best is None or d < best[0]:
+                best = (d, name)
+    return best[1] if best else None
+
+
+def http_json(url):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        return json.loads(r.read().decode())
+
+
+def place_online(lat, lon):
+    try:
+        d = http_json("https://nominatim.openstreetmap.org/reverse?format=json&zoom=10&lat=%.5f&lon=%.5f"
+                      % (lat, lon))
+        a = d.get("address", {})
+        for k in ("city", "town", "village", "municipality", "hamlet", "county"):
+            if a.get(k):
+                return a[k]
+    except Exception:
+        pass
+    return None
+
+
+class Weather(threading.Thread):
+    """Location once per start (GPS), place name, and the weather every 30 min."""
+
+    def __init__(self, launcher):
+        super().__init__(daemon=True)
+        self.l = launcher
+        self.loc = None        # {"lat", "lon", "place", "when"}
+        self.wx = None         # {"temp", "feels", "code", "day", "wind", "hum", "hi", "lo", "units", "when"}
+        self.status = "waiting for GPS"
+        self.wanted = threading.Event()
+        self.force = False
+        self.got_fix = False
+        try:
+            c = json.load(open(WX_CACHE))
+            self.loc, self.wx = c.get("loc"), c.get("wx")
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(WX_CACHE), exist_ok=True)
+            with open(WX_CACHE + ".tmp", "w") as f:
+                json.dump({"loc": self.loc, "wx": self.wx}, f)
+            os.replace(WX_CACHE + ".tmp", WX_CACHE)
+        except OSError:
+            pass
+
+    def units(self):
+        u = self.l.ucfg.get("units")
+        if u in ("metric", "imperial"):
+            return u
+        tz = self.l.sstate.get("tz") or os.path.realpath("/etc/localtime")
+        return "imperial" if "America/" in tz and not any(c in tz for c in ("Mexico", "Argentina", "Sao_Paulo",
+                                                                            "Bogota", "Lima", "Santiago")) else "metric"
+
+    def changed(self):
+        self.l.dirty = True
+
+    def run(self):
+        next_fix = next_wx = 0.0
+        last_units = None
+        while True:
+            self.wanted.wait(10)
+            now = time.monotonic()
+            if not self.got_fix and now >= next_fix:
+                self.status = "waiting for GPS"
+                fix = gps_fix_once()
+                if fix:
+                    lat, lon = fix
+                    moved = not self.loc or abs(self.loc["lat"] - lat) + abs(self.loc["lon"] - lon) > 0.02
+                    place = (self.loc or {}).get("place") if not moved else None
+                    if not place:
+                        place = place_offline(lat, lon) or place_online(lat, lon)
+                    self.loc = {"lat": lat, "lon": lon, "place": place, "when": time.time()}
+                    self.got_fix = True
+                    if moved:
+                        next_wx = 0
+                    self.save()
+                    self.changed()
+                else:
+                    next_fix = now + 120
+            units = self.units()
+            if self.wx and self.wx.get("units") != units and units != last_units:
+                self.force = True            # units changed in Settings: one fresh download
+            last_units = units
+            stale = not self.wx or time.time() - self.wx.get("when", 0) > WX_EVERY
+            if self.loc and (self.force or (stale and now >= next_wx)):
+                self.force = False
+                try:
+                    q = ("https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+                         "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,"
+                         "wind_speed_10m,is_day&daily=temperature_2m_max,temperature_2m_min"
+                         "&forecast_days=1&timezone=auto" % (self.loc["lat"], self.loc["lon"]))
+                    if units == "imperial":
+                        q += "&temperature_unit=fahrenheit&wind_speed_unit=mph"
+                    d = http_json(q)
+                    c, dy = d["current"], d["daily"]
+                    self.wx = {"temp": c["temperature_2m"], "feels": c["apparent_temperature"],
+                               "code": int(c["weather_code"]), "day": bool(c.get("is_day", 1)),
+                               "wind": c["wind_speed_10m"], "hum": c["relative_humidity_2m"],
+                               "hi": dy["temperature_2m_max"][0], "lo": dy["temperature_2m_min"][0],
+                               "units": units, "when": time.time()}
+                    if not self.loc.get("place"):
+                        self.loc["place"] = place_online(self.loc["lat"], self.loc["lon"])
+                    self.status = ""
+                    self.save()
+                    next_wx = now + WX_EVERY
+                except Exception:
+                    self.status = "no internet"
+                    next_wx = now + 300
+                self.changed()
+            if not self.l.landscape:
+                self.wanted.clear()
+
+
+# ---- the launcher ----------------------------------------------------------
+
+class Launcher:
+    def __init__(self, args):
+        import pygame
+        self.pg = pygame
+        self.args = args
+        path = args.log or os.environ.get("N564_LAUNCHER_LOG")
+        self.logf = open(path, "a") if path else None
+        self.W = self.H = 0
+        os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "n564-launcher")
+        os.environ.setdefault("SDL_VIDEO_X11_WMCLASS", "n564-launcher")
+        os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+        if args.screenshot:
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+        pygame.display.init()
+        pygame.font.init()
+        pygame.display.set_caption(TITLE)
+        if args.screenshot:
+            w, h = (int(v) for v in args.size.split("x"))
+            self.screen = pygame.display.set_mode((w, h))
+        elif args.windowed:
+            w, h = (int(v) for v in args.windowed.split("x"))
+            self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
+        else:
+            self.screen = pygame.display.set_mode((600, 900), pygame.RESIZABLE)
+            pygame.mouse.set_visible(False)
+        pygame.display.set_allow_screensaver(True)
+
+        self.cfg = {"pinned": None, "hidden": None}
+        try:
+            self.cfg.update(json.load(open(CONFIG)))
+        except (OSError, ValueError):
+            pass
+        self.fonts, self.text_cache, self.icons = {}, {}, {}
+        self.glyph_cache = {}
+        self.apps = self.demo_apps() if args.demo else load_apps()
+        if self.cfg["pinned"] is None:
+            ids = {a.id for a in self.apps}
+            self.cfg["pinned"] = [p for p in DEFAULT_PINS if p in ids]
+            if "org.codeberg.dnkl.foot" in self.cfg["pinned"] and "foot" in self.cfg["pinned"]:
+                self.cfg["pinned"].remove("foot")
+        if self.cfg["hidden"] is None:
+            self.cfg["hidden"] = list(DEFAULT_HIDDEN)
+
+        self.scroll = 0
+        self.content_h = 0
+        self.page = None            # None = home, or "settings" / "timezone" / "about"
+        self.pscroll = 0
+        self.page_h = 0
+        self.r_page = None
+        self.sstate = {}
+        self.ucfg = self.ucfg_load()
+        self.slider_rects = {}
+        self.watcher = None
+        self.landscape = False
+        self.weather = None
+        if not args.demo:
+            self.weather = Weather(self)
+            self.weather.start()
+        self.show_hidden = False
+        self.press = None
+        self.slider = None
+        self.modal = None
+        self.toast, self.toast_t = None, 0
+        self.hits = []
+        self.windows = []
+        self.focused = True
+        self.dirty = True
+        self.vol_sent = 0
+        self.auto_bl = (not args.demo and
+                        run(["systemctl", "--user", "is-active", "n564-autobrightness"]).strip() == "active")
+        self.t_slow = self.t_fast = 0
+        self.refresh(all_=True)
+        self.layout()
+
+    # -- data
+
+    def demo_apps(self):
+        names = ["Navigator", "Terminal", "Files", "Firefox ESR", "VLC media player",
+                 "Kiwix", "Wi-Fi", "Text Editor", "Image Viewer", "Calculator",
+                 "Sudoku", "Music", "Settings", "Mines", "Chess", "Maps Maker"]
+        ids = ["n564-nav", "org.codeberg.dnkl.foot", "pcmanfm", "firefox-esr", "vlc",
+               "kiwix", "n564-wifi", "mousepad", "ristretto", "galculator",
+               "gnome-sudoku", "lollypop", "settings", "gnome-mines", "xboard", "mapmaker"]
+        return sorted([App(i, n, "true", "", False) for i, n in zip(ids, names)],
+                      key=lambda a: a.name.lower())
+
+    def refresh(self, all_=False):
+        """Poll the slow-changing state. Returns True when something changed."""
+        if self.args.demo:
+            self.batt, self.charging = 76, False
+            self.wifi = "Basecamp"
+            self.vol, self.muted = 0.55, False
+            self.bright = 0.7
+            self.rot_locked = False
+            self.bl_manual = False
+            self.windows = [{"id": 1, "name": "Navigator", "app": "navigator", "focused": False},
+                            {"id": 2, "name": "debian@n564: ~", "app": "foot", "focused": False},
+                            {"id": 3, "name": "Downloads - File Manager", "app": "pcmanfm", "focused": False}]
+            return False
+        old = self.state_key()
+        now = time.monotonic()
+        if all_ or now - self.t_slow > 20:
+            self.t_slow = now
+            self.batt, self.charging = battery()
+            self.wifi = wifi_name()
+        fast = 6.0 if os.path.exists(LOWPOWER_FLAG) else 2.5
+        if all_ or now - self.t_fast > fast:
+            self.t_fast = now
+            if self.page:
+                self.read_settings_state()
+            if not self.slider:
+                self.vol, self.muted = volume_get()
+                self.bright = brightness_get()
+            self.rot_locked = os.path.exists(ROT_LOCK)
+            self.bl_manual = os.path.exists(BL_MANUAL)
+            self.windows = sway_windows(os.getpid())
+        return old != self.state_key()
+
+    def state_key(self):
+        return (getattr(self, "batt", None), getattr(self, "charging", None), getattr(self, "wifi", None),
+                getattr(self, "vol", None), getattr(self, "muted", None), getattr(self, "bright", None),
+                getattr(self, "rot_locked", None), getattr(self, "bl_manual", None),
+                tuple((w["id"], w["name"]) for w in self.windows),
+                tuple(sorted(getattr(self, "sstate", {}).items())))
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            with open(CONFIG + ".tmp", "w") as f:
+                json.dump({"pinned": self.cfg["pinned"], "hidden": self.cfg["hidden"]}, f, indent=1)
+            os.replace(CONFIG + ".tmp", CONFIG)
+        except OSError:
+            pass
+
+    # -- drawing helpers
+
+    def font(self, kind, size):
+        px = max(9, int(size * self.s))
+        key = (kind, px)
+        if key not in self.fonts:
+            path = next((p for p in FONT_FILES[kind] if os.path.exists(p)), None)
+            self.fonts[key] = self.pg.font.Font(path, px)
+        return self.fonts[key]
+
+    def text(self, s, kind, size, color, pos=None, anchor="topleft", track=0):
+        key = (s, kind, size, color, track, self.s)
+        surf = self.text_cache.get(key)
+        if surf is None:
+            f = self.font(kind, size)
+            if track:
+                gap = max(1, int(track * self.s))
+                gl = [f.render(ch, True, color) for ch in s]
+                w = sum(g.get_width() for g in gl) + gap * max(0, len(gl) - 1)
+                surf = self.pg.Surface((max(1, w), f.get_height()), self.pg.SRCALPHA)
+                x = 0
+                for g in gl:
+                    surf.blit(g, (x, 0))
+                    x += g.get_width() + gap
+            else:
+                surf = f.render(s, True, color)
+            if len(self.text_cache) > 800:
+                self.text_cache.clear()
+            self.text_cache[key] = surf
+        if pos is not None:
+            r = surf.get_rect(**{anchor: pos})
+            self.screen.blit(surf, r)
+            return r
+        return surf
+
+    def fit(self, s, kind, size, width):
+        f = self.font(kind, size)
+        if f.size(s)[0] <= width:
+            return s
+        while s and f.size(s + "…")[0] > width:
+            s = s[:-1]
+        return s + "…"
+
+    def wrap2(self, s, kind, size, width):
+        """At most two lines, the second shortened with an ellipsis."""
+        f = self.font(kind, size)
+        if f.size(s)[0] <= width:
+            return [s]
+        words, line = s.split(), ""
+        for i, w in enumerate(words):
+            t = (line + " " + w).strip()
+            if f.size(t)[0] > width and line:
+                return [line, self.fit(" ".join(words[i:]), kind, size, width)]
+            line = t
+        return [self.fit(s, kind, size, width)]
+
+    def panel(self, r, fill=PANEL, border=LINE, brackets=True):
+        pg = self.pg
+        pg.draw.rect(self.screen, fill, r)
+        pg.draw.rect(self.screen, border, r, 1)
+        if brackets:
+            n, w = int(9 * self.s), 2
+            x0, y0, x1, y1 = r.left, r.top, r.right - 1, r.bottom - 1
+            for x, y, dx, dy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+                pg.draw.line(self.screen, DIM, (x, y), (x + dx * n, y), w)
+                pg.draw.line(self.screen, DIM, (x, y), (x, y + dy * n), w)
+
+    def hit(self, r, cb, long_cb=None, key=None, clip=None):
+        r = self.pg.Rect(r)
+        if clip is not None:
+            r = r.clip(clip)
+            if r.width <= 0 or r.height <= 0:
+                return
+        self.hits.append((r, cb, long_cb, key))
+
+    def pressed(self, key):
+        p = self.press
+        return p is not None and not p["moved"] and p.get("key") == key and key is not None
+
+    # -- icons
+
+    def icon_for(self, app, size):
+        key = (app.id, size)
+        if key in self.icons:
+            return self.icons[key]
+        surf = None
+        name = app.icon
+        paths = []
+        if name and os.path.isabs(name):
+            paths = [name]
+        elif name:
+            for d in ICON_DIRS:
+                for ext in (".png", ".svg", ".xpm"):
+                    paths.append(os.path.join(d, name + ext))
+        for p in paths:
+            if os.path.exists(p):
+                try:
+                    img = self.pg.image.load(p).convert_alpha()
+                    w, h = img.get_size()
+                    k = size / max(w, h)
+                    surf = self.pg.transform.smoothscale(img, (max(1, int(w * k)), max(1, int(h * k))))
+                    break
+                except (self.pg.error, ValueError, FileNotFoundError):
+                    continue
+        if surf is None:
+            surf = self.letter_icon(app.name, size)
+        self.icons[key] = surf
+        return surf
+
+    def letter_icon(self, name, size):
+        pg = self.pg
+        hue = (sum(ord(c) for c in name) * 37 % 360) / 360.0
+        r, g, b = colorsys.hls_to_rgb(hue, 0.42, 0.45)
+        surf = pg.Surface((size, size), pg.SRCALPHA)
+        pg.draw.rect(surf, (int(r * 255), int(g * 255), int(b * 255)), surf.get_rect(),
+                     border_radius=int(size * 0.22))
+        pg.draw.rect(surf, (255, 255, 255, 60), surf.get_rect(), 2, border_radius=int(size * 0.22))
+        letter = (name.strip()[:1] or "?").upper()
+        t = self.font("bold", size * 0.55 / self.s).render(letter, True, TEXT)
+        surf.blit(t, t.get_rect(center=(size // 2, size // 2)))
+        return surf
+
+    # -- icons: drawn 4x larger and scaled down (anti-aliased), cached ------
+
+    def glyph(self, kind, cx, cy, s, color):
+        """Line icon `kind`, centred on (cx, cy), half size s."""
+        key = (kind, int(s), color)
+        surf = self.glyph_cache.get(key)
+        if surf is None:
+            size = max(4, int(s * 2.3))
+            big = self.pg.Surface((size * SS, size * SS), self.pg.SRCALPHA)
+            draw_icon(self.pg, big, kind, size * SS / 2, size * SS / 2, s * SS, color)
+            surf = self.pg.transform.smoothscale(big, (size, size))
+            if len(self.glyph_cache) > 300:
+                self.glyph_cache.clear()
+            self.glyph_cache[key] = surf
+        self.screen.blit(surf, surf.get_rect(center=(int(cx), int(cy))))
+
+    # -- layout
+
+    def layout(self):
+        self.W, self.H = self.screen.get_size()
+        self.s = max(0.6, min(self.W, self.H) / 600.0)
+        s, W, H = self.s, self.W, self.H
+        pad = int(12 * s)
+        self.pad = pad
+        self.landscape = W > H * 1.15
+        head_h, ctrl_h = int(92 * s), int(236 * s)
+        if self.landscape:
+            col = int(min(W * 0.42, 430 * s))
+            self.r_head = self.pg.Rect(pad, pad, col, head_h)
+            room = H - head_h - ctrl_h - 4 * pad
+            wx_h = min(room, int(196 * s))
+            if wx_h >= int(110 * s):
+                self.r_wx = self.pg.Rect(pad, self.r_head.bottom + pad, col, wx_h)
+                top = self.r_wx.bottom + pad
+            else:
+                self.r_wx = None
+                top = self.r_head.bottom + pad
+            self.r_ctrl = self.pg.Rect(pad, top, col, ctrl_h)
+            self.r_list = self.pg.Rect(col + 2 * pad, pad, W - col - 3 * pad, H - 2 * pad)
+        else:
+            self.r_wx = None
+            self.r_head = self.pg.Rect(pad, pad, W - 2 * pad, head_h)
+            self.r_ctrl = self.pg.Rect(pad, self.r_head.bottom + pad, W - 2 * pad, ctrl_h)
+            top = self.r_ctrl.bottom + pad
+            self.r_list = self.pg.Rect(pad, top, W - 2 * pad, H - top - pad)
+        self.text_cache.clear()
+        self.icons.clear()
+        self.glyph_cache.clear()
+        if self.weather and self.landscape:
+            self.weather.wanted.set()
+        self.dirty = True
+        self.log("layout", "landscape" if self.landscape else "portrait")
+
+    # -- frame
+
+    def draw(self):
+        self.hits = []
+        self.slider_rects = {}
+        self.screen.fill(BG)
+        if self.page:
+            self.draw_page()
+        else:
+            self.draw_header()
+            if self.r_wx:
+                self.draw_weather()
+            self.draw_controls()
+            self.draw_list()
+        if self.modal:
+            self.draw_modal()
+        if self.toast and time.monotonic() - self.toast_t < 2.5:
+            self.draw_toast()
+        self.pg.display.flip()
+        self.dirty = False
+
+    def draw_header(self):
+        r, s = self.r_head, self.s
+        now = time.localtime()
+        self.text(time.strftime(self.clock_fmt(), now).lstrip("0") or "0", "bold", 60, TEXT, (r.left + int(4 * s), r.centery + int(2 * s)),
+                  "midleft")
+        self.text(time.strftime("%a %d %b", now).upper(), "mono", 15, DIM,
+                  (r.right - int(4 * s), r.top + int(16 * s)), "topright", track=1)
+        y = r.top + int(44 * s)
+        if self.batt is not None:
+            col = ALERT if self.batt <= 15 and not self.charging else (ACCENT if self.charging else TEXT)
+            t = f"{self.batt}%" + (" CHG" if self.charging else "")
+            br = self.text(t, "mono", 17, col, (r.right - int(4 * s), y), "topright")
+            # battery outline
+            bw, bh = int(30 * s), int(15 * s)
+            b = self.pg.Rect(br.left - bw - int(10 * s), br.centery - bh // 2, bw, bh)
+            self.pg.draw.rect(self.screen, col, b, 2)
+            self.pg.draw.rect(self.screen, col, (b.right, b.centery - bh // 4, max(2, int(3 * s)), bh // 2))
+            fill = b.inflate(-6, -6)
+            fill.width = max(0, int(fill.width * self.batt / 100))
+            self.pg.draw.rect(self.screen, col, fill)
+
+    def weather_view(self):
+        """(loc, wx, status) from the worker, or made-up values in --demo."""
+        if self.args.demo:
+            return ({"lat": 47.6062, "lon": -122.3321, "place": "Seattle"},
+                    {"temp": 48.2, "feels": 45.0, "code": 2, "day": True, "wind": 7.4, "hum": 71,
+                     "hi": 51.0, "lo": 41.3, "units": "imperial", "when": time.time() - 600}, "")
+        w = self.weather
+        return (w.loc, w.wx, w.status) if w else (None, None, "")
+
+    def draw_weather(self):
+        r, s = self.r_wx, self.s
+        self.panel(r)
+        loc, wx, status = self.weather_view()
+        x = r.left + int(16 * s)
+        if wx:
+            label, icon = WMO.get(wx["code"], ("", "cloud"))
+            if icon == "clear" and not wx.get("day", True):
+                icon = "night"
+            deg = "°F" if wx.get("units") == "imperial" else "°C"
+            speed = "mph" if wx.get("units") == "imperial" else "km/h"
+            isz = int(34 * s)
+            self.glyph("wx-" + icon, x + isz, r.top + int(16 * s) + isz, isz, TEXT)
+            tx = x + 2 * isz + int(16 * s)
+            t = self.text("%d%s" % (round(wx["temp"]), deg), "bold", 44, TEXT, (tx, r.top + int(8 * s)))
+            self.text(label, "sans", 18, TEXT, (t.right + int(14 * s), r.top + int(16 * s)))
+            self.text("H %d°  L %d°  feels %d°" % (round(wx["hi"]), round(wx["lo"]), round(wx["feels"])),
+                      "mono", 13, DIM, (t.right + int(14 * s), r.top + int(44 * s)))
+            self.text("wind %d %s   humidity %d%%" % (round(wx["wind"]), speed, round(wx["hum"])),
+                      "mono", 13, DIM, (tx, t.bottom + int(6 * s)))
+        else:
+            self.text("WEATHER", "mono", 13, DIM, (x, r.top + int(16 * s)), track=2)
+            self.text(status or "loading", "sans", 18, TEXT, (x, r.top + int(42 * s)))
+        y = r.bottom - int(14 * s)
+        if loc:
+            place = loc.get("place") or "unknown place"
+            self.text(self.fit(place, "sans", 17, r.width - int(32 * s)), "sans", 17, ACCENT,
+                      (x, y - int(22 * s)), "bottomleft")
+            info = fmt_latlon(loc["lat"], loc["lon"])
+            if wx:
+                mins = int((time.time() - wx["when"]) / 60)
+                info += "   " + ("now" if mins < 1 else "%d min ago" % mins if mins < 120 else "%d h ago" % (mins // 60))
+                if status:
+                    info += " (" + status + ")"
+            self.text(self.fit(info, "mono", 12, r.width - int(32 * s)), "mono", 12, DIM, (x, y), "bottomleft")
+        elif wx is None:
+            self.text("needs a GPS fix once, then internet", "mono", 12, DIM, (x, y), "bottomleft")
+
+    def draw_controls(self):
+        r, s, pad = self.r_ctrl, self.s, self.pad
+        self.panel(r)
+        inner = r.inflate(-2 * pad, -2 * pad)
+        row_h = int(56 * s)
+        vol_r = self.pg.Rect(inner.left, inner.top, inner.width, row_h)
+        bri_r = self.pg.Rect(inner.left, vol_r.bottom + int(8 * s), inner.width, row_h)
+        # volume: tap the speaker to mute
+        vol_ok = self.vol is not None
+        self.draw_slider(vol_r, "volume", "speaker", self.vol if vol_ok else 0,
+                         "MUTED" if self.muted else (f"{int(round(self.vol * 100))}%" if vol_ok else "NO AUDIO"),
+                         muted=self.muted or not vol_ok, on_icon=self.toggle_mute if vol_ok else None)
+        auto_txt = None
+        if self.auto_bl:
+            auto_txt = "AUTO" if not self.bl_manual else "MANUAL"
+        self.draw_slider(bri_r, "bright", "sun", self.bright or 0,
+                         f"{int(round((self.bright or 0) * 100))}%", chip=auto_txt,
+                         chip_on=not self.bl_manual, on_chip=self.toggle_auto_bl)
+        # buttons
+        top = bri_r.bottom + int(12 * s)
+        bh = inner.bottom - top
+        btns = [("wifi", "WI-FI", (self.wifi or "OFF"), self.open_wifi, bool(self.wifi)),
+                ("lock" if self.rot_locked else "rotate", "ROTATE", "LOCKED" if self.rot_locked else "AUTO",
+                 self.toggle_rotation, not self.rot_locked),
+                ("gear", "SETTINGS", "", self.open_settings, False),
+                ("power", "POWER", "", self.open_power, False)]
+        n = len(btns)
+        gap = int(8 * s)
+        bw = (inner.width - gap * (n - 1)) / n
+        for i, (g, label, sub, cb, on) in enumerate(btns):
+            br = self.pg.Rect(int(inner.left + i * (bw + gap)), top, int(bw), bh)
+            key = "btn" + label
+            self.pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else BG, br)
+            self.pg.draw.rect(self.screen, ACCENT if on else LINE, br, 1)
+            gcol = ACCENT if on else TEXT
+            self.glyph(g, br.centerx, br.top + int(bh * 0.34), int(15 * s), gcol)
+            self.text(label, "mono", 13, TEXT, (br.centerx, br.top + int(bh * 0.62)), "center", track=1)
+            if sub:
+                self.text(self.fit(sub, "mono", 11, br.width - 6), "mono", 11, DIM,
+                          (br.centerx, br.top + int(bh * 0.84)), "center")
+            self.hit(br, cb, key=key)
+
+    def draw_slider(self, r, name, glyph, value, label, muted=False, on_icon=None,
+                    chip=None, chip_on=False, on_chip=None):
+        s = self.s
+        ic = self.pg.Rect(r.left, r.top, r.height, r.height)
+        self.pg.draw.rect(self.screen, PANEL_HI if self.pressed(name + "-icon") else BG, ic)
+        self.pg.draw.rect(self.screen, LINE, ic, 1)
+        self.glyph(glyph, ic.centerx, ic.centery, int(14 * s), DIM if muted else TEXT)
+        if muted and glyph == "speaker":
+            self.glyph("close", ic.centerx + int(14 * s), ic.centery, int(9 * s), ALERT)
+        if on_icon:
+            self.hit(ic, on_icon, key=name + "-icon")
+        right = r.right
+        if chip:
+            cw = int(92 * s)
+            cr = self.pg.Rect(r.right - cw, r.top, cw, r.height)
+            self.pg.draw.rect(self.screen, PANEL_HI if self.pressed(name + "-chip") else BG, cr)
+            self.pg.draw.rect(self.screen, ACCENT if chip_on else LINE, cr, 1)
+            self.text(chip, "mono", 13, ACCENT if chip_on else DIM, cr.center, "center", track=1)
+            self.hit(cr, on_chip, key=name + "-chip")
+            right = cr.left - int(8 * s)
+        track = self.pg.Rect(ic.right + int(10 * s), r.top, right - ic.right - int(10 * s), r.height)
+        self.pg.draw.rect(self.screen, BG, track)
+        self.pg.draw.rect(self.screen, LINE, track, 1)
+        fill = track.inflate(-6, -6)
+        fill.width = int(fill.width * max(0.0, min(1.0, value)))
+        self.pg.draw.rect(self.screen, DIM if muted else ACCENT, fill)
+        self.text(label, "mono", 15, BG if value > 0.25 and not muted else TEXT,
+                  (track.left + int(12 * s), track.centery), "midleft")
+        self.slider_rects[name] = track
+
+    def build_content(self, width):
+        """Scrollable list: open windows, pinned apps, all apps."""
+        s = self.s
+        items = []
+        y = 0
+        if self.windows:
+            items.append(("label", y, "OPEN"))
+            y += int(30 * s)
+            cols = 2 if width > 360 * s else 1
+            cw = width / cols
+            ch = int(58 * s)
+            for i, w in enumerate(self.windows):
+                c, rr = i % cols, i // cols
+                items.append(("win", self.pg.Rect(int(c * cw), y + rr * (ch + int(6 * s)),
+                                                  int(cw) - int(6 * s), ch), w))
+            y += ((len(self.windows) + cols - 1) // cols) * (ch + int(6 * s)) + int(10 * s)
+        hidden = set(self.cfg["hidden"])
+        pins = [a for p in self.cfg["pinned"] for a in self.apps if a.id == p and a.id not in hidden]
+        rest = [a for a in self.apps if a.id not in self.cfg["pinned"] and
+                (a.id not in hidden or self.show_hidden)]
+        cols = max(3, int(width // (138 * s)))
+        tw = width / cols
+        th = int(142 * s)
+        for label, lst in (("PINNED", pins), ("ALL APPS", rest)):
+            if not lst:
+                continue
+            items.append(("label", y, label))
+            y += int(30 * s)
+            for i, a in enumerate(lst):
+                c, rr = i % cols, i // cols
+                items.append(("app", self.pg.Rect(int(c * tw), y + rr * th, int(tw), th), a))
+            y += ((len(lst) + cols - 1) // cols) * th + int(10 * s)
+        nh = len([a for a in self.apps if a.id in hidden])
+        if nh:
+            items.append(("hidden", self.pg.Rect(0, y, int(width), int(48 * s)), nh))
+            y += int(56 * s)
+        return items, y
+
+    def draw_list(self):
+        r, s = self.r_list, self.s
+        items, self.content_h = self.build_content(r.width - int(10 * s))
+        self.scroll = max(0, min(self.scroll, max(0, self.content_h - r.height)))
+        self.screen.set_clip(r)
+        oy = r.top - self.scroll
+        hidden = set(self.cfg["hidden"])
+        for kind, geo, data in items:
+            if kind == "label":
+                y = oy + geo
+                if y > r.bottom or y + 30 * s < r.top:
+                    continue
+                t = self.text(data, "mono", 13, DIM, (r.left + int(2 * s), y + int(6 * s)), track=2)
+                self.pg.draw.line(self.screen, LINE, (t.right + int(10 * s), t.centery),
+                                  (r.right, t.centery), 1)
+                continue
+            rect = geo.move(r.left, oy)
+            if rect.bottom < r.top or rect.top > r.bottom:
+                continue
+            if kind == "app":
+                self.draw_tile(rect, data, data.id in hidden, r)
+            elif kind == "win":
+                self.draw_window_chip(rect, data, r)
+            elif kind == "hidden":
+                key = "hidden-toggle"
+                self.pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else BG, rect)
+                self.pg.draw.rect(self.screen, LINE, rect, 1)
+                t = (f"HIDE {data} HIDDEN APPS" if self.show_hidden else f"SHOW {data} HIDDEN APPS")
+                self.text(t, "mono", 13, DIM, rect.center, "center", track=1)
+                self.hit(rect, self.toggle_show_hidden, key=key, clip=r)
+        self.screen.set_clip(None)
+        # scroll indicator
+        if self.content_h > r.height:
+            frac = r.height / self.content_h
+            bar_h = max(int(40 * s), int(r.height * frac))
+            y = r.top + int((r.height - bar_h) * self.scroll / max(1, self.content_h - r.height))
+            self.pg.draw.rect(self.screen, LINE, (r.right - max(3, int(4 * s)), y, max(3, int(4 * s)), bar_h))
+
+    def draw_tile(self, rect, app, is_hidden, clip):
+        s = self.s
+        key = "app:" + app.id
+        inner = rect.inflate(-int(6 * s), -int(6 * s))
+        if self.pressed(key):
+            self.panel(inner, fill=PANEL_HI)
+        isz = int(64 * s)
+        ic = self.icon_for(app, isz)
+        if is_hidden:
+            ic = ic.copy()
+            ic.set_alpha(90)
+        self.screen.blit(ic, ic.get_rect(center=(inner.centerx, inner.top + int(14 * s) + isz // 2)))
+        lines = self.wrap2(app.name, "sans", 16, inner.width - int(8 * s))
+        y = inner.top + int(22 * s) + isz
+        for ln in lines:
+            t = self.text(ln, "sans", 16, DIM if is_hidden else TEXT, (inner.centerx, y), "midtop")
+            y = t.bottom
+        self.hit(inner, lambda a=app: self.launch(a), lambda a=app: self.app_menu(a), key=key, clip=clip)
+
+    def draw_window_chip(self, rect, w, clip):
+        s = self.s
+        key = f"win:{w['id']}"
+        self.panel(rect, fill=PANEL_HI if self.pressed(key) else PANEL, brackets=False)
+        xr = self.pg.Rect(rect.right - rect.height, rect.top, rect.height, rect.height)
+        self.pg.draw.line(self.screen, LINE, (xr.left, xr.top + 8), (xr.left, xr.bottom - 8), 1)
+        self.glyph("close", xr.centerx, xr.centery, int(14 * s),
+                   ALERT if self.pressed(key + "x") else DIM)
+        title = self.fit(w["name"], "sans", 16, xr.left - rect.left - int(20 * s))
+        app = (w["app"] or "").upper()
+        self.text(title, "sans", 16, TEXT, (rect.left + int(12 * s), rect.top + int(8 * s)))
+        if app:
+            self.text(self.fit(app, "mono", 11, xr.left - rect.left - int(20 * s)), "mono", 11, DIM,
+                      (rect.left + int(12 * s), rect.bottom - int(8 * s)), "bottomleft", track=1)
+        body = self.pg.Rect(rect.left, rect.top, xr.left - rect.left, rect.height)
+        self.hit(xr, lambda i=w["id"]: self.close_window(i), key=key + "x", clip=clip)
+        self.hit(body, lambda i=w["id"]: self.focus_window(i), key=key, clip=clip)
+
+    def draw_modal(self):
+        pg, s = self.pg, self.s
+        shade = pg.Surface((self.W, self.H), pg.SRCALPHA)
+        shade.fill((0, 0, 0, 170))
+        self.screen.blit(shade, (0, 0))
+        title, buttons = self.modal
+        bw = int(min(self.W - 40 * s, 420 * s))
+        bh = int(64 * s)
+        gap = int(10 * s)
+        h = int(70 * s) + len(buttons) * (bh + gap) + int(10 * s)
+        box = pg.Rect(0, 0, bw, h)
+        box.center = (self.W // 2, self.H // 2)
+        self.hit(pg.Rect(0, 0, self.W, self.H), self.close_modal, key="modal-bg")
+        self.hit(box, None, key="modal-box")
+        self.panel(box)
+        self.text(self.fit(title, "bold", 22, bw - 30 * s), "bold", 22, TEXT,
+                  (box.centerx, box.top + int(36 * s)), "center")
+        y = box.top + int(70 * s)
+        for label, cb, col in buttons:
+            br = pg.Rect(box.left + int(16 * s), y, bw - int(32 * s), bh)
+            key = "modal:" + label
+            pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else BG, br)
+            pg.draw.rect(self.screen, col, br, 1)
+            self.text(label, "mono", 16, col, br.center, "center", track=2)
+            self.hit(br, cb, key=key)
+            y += bh + gap
+
+    def draw_toast(self):
+        s = self.s
+        t = self.text(self.toast, "mono", 15, BG)
+        r = t.get_rect()
+        r.inflate_ip(int(36 * s), int(22 * s))
+        r.midbottom = (self.W // 2, self.H - int(24 * s))
+        self.pg.draw.rect(self.screen, ACCENT, r)
+        self.screen.blit(t, t.get_rect(center=r.center))
+
+    # -- actions
+
+    def say(self, msg):
+        self.toast, self.toast_t = msg, time.monotonic()
+        self.dirty = True
+
+    def launch(self, app):
+        if self.args.demo:
+            return
+        if not (self.watcher and self.watcher.alive):
+            swaymsg(f"workspace {APP_WS}")  # no event watcher: open it beside the other apps
+        self.launched_t = time.monotonic()
+        if spawn(app.command()):
+            self.say(f"OPENING {app.name.upper()}")
+            self.t_fast = 0
+        else:
+            self.say(f"CANNOT START {app.name.upper()}")
+
+    def app_menu(self, app):
+        pinned = app.id in self.cfg["pinned"]
+        hidden = app.id in self.cfg["hidden"]
+        self.modal = (app.name, [
+            ("UNPIN" if pinned else "PIN TO TOP", lambda: self.toggle_pin(app), ACCENT),
+            ("UNHIDE" if hidden else "HIDE", lambda: self.toggle_hide(app), WARN),
+            ("CANCEL", self.close_modal, DIM)])
+        self.dirty = True
+
+    def toggle_pin(self, app):
+        if app.id in self.cfg["pinned"]:
+            self.cfg["pinned"].remove(app.id)
+        else:
+            self.cfg["pinned"].append(app.id)
+            if app.id in self.cfg["hidden"]:
+                self.cfg["hidden"].remove(app.id)
+        self.save()
+        self.close_modal()
+
+    def toggle_hide(self, app):
+        if app.id in self.cfg["hidden"]:
+            self.cfg["hidden"].remove(app.id)
+        else:
+            self.cfg["hidden"].append(app.id)
+            if app.id in self.cfg["pinned"]:
+                self.cfg["pinned"].remove(app.id)
+        self.save()
+        self.close_modal()
+
+    def toggle_show_hidden(self):
+        self.show_hidden = not self.show_hidden
+        self.dirty = True
+
+    def close_modal(self):
+        self.modal = None
+        self.dirty = True
+
+    def focus_window(self, wid):
+        spawn(["swaymsg", f"[con_id={wid}] focus"])
+
+    def close_window(self, wid):
+        spawn(["swaymsg", f"[con_id={wid}] kill"])
+        self.windows = [w for w in self.windows if w["id"] != wid]
+        self.t_fast = time.monotonic() - 1.5     # look again shortly
+        self.dirty = True
+
+    def open_wifi(self):
+        # like any app: open it on the app workspace, or it stays hidden behind us
+        if not self.args.demo:
+            if not (self.watcher and self.watcher.alive):
+                swaymsg(f"workspace {APP_WS}")
+            self.launched_t = time.monotonic()
+        spawn(["sh", "-c", "pkill -f n564-wifi || n564-wifi"])
+
+    def toggle_rotation(self):
+        if self.args.demo:
+            return
+        run(["n564-autorotate", "toggle"], 3.0)
+        self.rot_locked = os.path.exists(ROT_LOCK)
+        self.say("ROTATION LOCKED" if self.rot_locked else "ROTATION AUTO")
+
+    def toggle_keyboard(self):
+        spawn(["pkill", "-RTMIN", "wvkbd-mobintl"])
+
+    def toggle_mute(self):
+        spawn(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        self.muted = not self.muted
+        self.dirty = True
+
+    def toggle_auto_bl(self):
+        if os.path.exists(BL_MANUAL):
+            os.remove(BL_MANUAL)
+            self.say("AUTO BRIGHTNESS")
+        else:
+            open(BL_MANUAL, "w").close()
+            self.say("MANUAL BRIGHTNESS")
+        self.bl_manual = os.path.exists(BL_MANUAL)
+
+    def open_power(self):
+        self.modal = ("Power", [
+            ("SCREEN OFF", self.screen_off_now, TEXT),
+            ("RESTART", lambda: self.power("reboot"), WARN),
+            ("POWER OFF", lambda: self.power("poweroff"), ALERT),
+            ("CANCEL", self.close_modal, DIM)])
+        self.dirty = True
+
+    def power(self, what):
+        self.close_modal()
+        self.say("RESTARTING" if what == "reboot" else "POWERING OFF")
+        self.draw()
+        # through the helper, so it works without polkit; plain systemctl otherwise
+        if self.args.demo:
+            return
+        r = subprocess.run(["sudo", "-n", HELPER, "power", what], capture_output=True)
+        if r.returncode:
+            spawn(["systemctl", what])
+
+    def screen_off_now(self):
+        self.close_modal()
+        self.draw()
+        spawn(["n564-screen", "off"])
+
+
+
+    def slider_set(self, name, x, final=False):
+        r = self.slider_rects[name]
+        v = max(0.0, min(1.0, (x - r.left - 3) / max(1, r.width - 6)))
+        now = time.monotonic()
+        if name == "volume":
+            if self.vol is None:
+                return
+            self.vol, self.muted = v, False
+            if final or now - self.vol_sent > 0.12:
+                self.vol_sent = now
+                spawn(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v:.3f}"])
+                if final:
+                    spawn(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        else:
+            v = max(0.03, v)
+            self.bright = v
+            if not self.args.demo:
+                if self.auto_bl and not os.path.exists(BL_MANUAL):
+                    open(BL_MANUAL, "w").close()      # dragging takes over from auto
+                    self.bl_manual = True
+                if final:
+                    # also records the level that n564-backlight on restores after idle
+                    if not spawn(["n564-backlight", "set", str(brightness_raw(v))]):
+                        brightness_set(v)
+                else:
+                    brightness_set(v)
+        self.dirty = True
+
+    # -- settings page ------------------------------------------------------
+
+    def ucfg_load(self):
+        try:
+            with open(USER_SETTINGS) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def ucfg_set(self, key, value):
+        d = self.ucfg_load()
+        d[key] = value
+        try:
+            os.makedirs(os.path.dirname(USER_SETTINGS), exist_ok=True)
+            with open(USER_SETTINGS + ".tmp", "w") as f:
+                json.dump(d, f, indent=1)
+            os.replace(USER_SETTINGS + ".tmp", USER_SETTINGS)
+        except OSError:
+            pass
+        self.ucfg = d
+
+    def helper(self, *args):
+        """Root helper through sudo without a password; True on success."""
+        if self.args.demo:
+            return True
+        try:
+            r = subprocess.run(["sudo", "-n", HELPER, *args], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            r = None
+        if r is None or r.returncode != 0:
+            err = (r.stderr if r else "") or ""
+            self.say("NEEDS THE UPDATE: RUN n564-update" if "password" in err or r is None
+                     else "COULD NOT CHANGE THAT")
+            return False
+        return True
+
+    def read_settings_state(self):
+        """Everything the Settings page shows (read when it opens and every few s)."""
+        st = {}
+        if self.args.demo:
+            st.update(wifi=True, bt=False, lowpower=False, tz="America/Los_Angeles",
+                      clock_src="GPS, 2 min ago (+0.2 s)", batt="76 %, discharging, 3.94 V, 27 °C",
+                      internal="5.2 GB free of 12 GB", sd="117 GB free of 119 GB")
+            self.sstate = st
+            return
+        def rf(kind):
+            ds = [d for d in glob.glob("/sys/class/rfkill/rfkill*") if read(d + "/type") == kind]
+            return bool(ds) and all(read(d + "/soft") == "0" and read(d + "/hard") == "0" for d in ds)
+        st["wifi"], st["bt"] = rf("wlan"), rf("bluetooth")
+        st["lowpower"] = os.path.exists(LOWPOWER_FLAG)
+        try:
+            st["tz"] = os.path.realpath("/etc/localtime").split("/zoneinfo/", 1)[1]
+        except IndexError:
+            st["tz"] = read("/etc/timezone") or "UTC"
+        src = "not synchronised yet"
+        if run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]).strip() == "yes":
+            src = "internet (NTP)"
+        else:
+            try:
+                g = json.load(open("/run/n564-gps-time.json"))
+                mins = int((time.time() - g["when"]) / 60)
+                src = "GPS, %s (%+.1f s)" % ("just now" if mins < 1 else "%d min ago" % mins, g["offset"])
+            except (OSError, ValueError, KeyError):
+                pass
+        st["clock_src"] = src
+        b = next((d for d in glob.glob("/sys/class/power_supply/*") if read(d + "/type") == "Battery"), None)
+        if b:
+            parts = [read(b + "/capacity") + " %", read(b + "/status").lower()]
+            uv = read(b + "/voltage_now")
+            if uv.lstrip("-").isdigit():
+                parts.append("%.2f V" % (int(uv) / 1e6))
+            t = read(b + "/temp")
+            if t.lstrip("-").isdigit():
+                parts.append("%d °C" % round(int(t) / 10))
+            st["batt"] = ", ".join(p for p in parts if p.strip())
+        else:
+            st["batt"] = "not found"
+
+        def free(path):
+            try:
+                v = os.statvfs(path)
+                return "%.1f GB free of %.0f GB" % (v.f_bavail * v.f_frsize / 1e9, v.f_blocks * v.f_frsize / 1e9)
+            except OSError:
+                return None
+        st["internal"] = free("/") or "?"
+        sd = None
+        for line in read("/proc/mounts").splitlines():
+            f = line.split()
+            if len(f) > 1 and f[0].startswith("/dev/mmcblk1"):
+                sd = free(f[1].replace("\\040", " "))
+                break
+        st["sd"] = sd or "no card"
+        self.sstate = st
+
+    def setting_rows(self):
+        st, uc = self.sstate, self.ucfg
+        rows = [("section", "CONNECTIONS"),
+                ("toggle", "Wi-Fi", self.wifi or ("on, not connected" if st["wifi"] else "off"),
+                 st["wifi"], lambda: self.set_radio("wlan", not self.sstate["wifi"])),
+                ("nav", "Choose Wi-Fi network", "", self.open_wifi),
+                ("toggle", "Bluetooth", "on" if st["bt"] else "off", st["bt"],
+                 lambda: self.set_radio("bluetooth", not self.sstate["bt"])),
+                ("toggle", "Airplane mode", "all radios off", not st["wifi"] and not st["bt"],
+                 lambda: self.set_radio("all", not (self.sstate["wifi"] or self.sstate["bt"]))),
+                ("section", "DISPLAY"),
+                ("slider", "bright", "Brightness"),
+                ]
+        if self.auto_bl:
+            rows.append(("toggle", "Automatic brightness", "light sensor", not self.bl_manual, self.toggle_auto_bl))
+        rows += [("choice", "Screen off after", SCREEN_OFF, int(uc.get("screen_off", 120)),
+                  lambda v: self.set_screen_off(v)),
+                 ("toggle", "Auto-rotate", "turn the screen with the tablet", not self.rot_locked,
+                  self.toggle_rotation),
+                 ("nav", "On-screen keyboard", "show / hide", self.toggle_keyboard),
+                 ("section", "SOUND"),
+                 ("slider", "volume", "Volume"),
+                 ("toggle", "Mute", "", bool(self.muted), self.toggle_mute),
+                 ("nav", "Test sound", "", self.test_sound),
+                 ("section", "POWER"),
+                 ("toggle", "Low power mode", "CPU max 800 MHz, dimmer, screen off after 30 s, Bluetooth off",
+                  st["lowpower"], self.toggle_lowpower),
+                 ("toggle", "Sleep when the screen is off",
+                  "power key wakes it" if can_suspend() else "needs boot v24 (kernel with suspend)",
+                  bool(uc.get("sleep", False)) and can_suspend(),
+                  lambda: self.ucfg_set("sleep", not self.ucfg.get("sleep", False)) if can_suspend()
+                  else self.say("FLASH BOOT V24 FIRST")),
+                 ("info", "Battery", st["batt"]),
+                 ("nav", "Restart or power off", "", self.open_power),
+                 ("section", "DATE & TIME"),
+                 ("info", "Now", time.strftime("%a %d %b %Y, " + self.clock_fmt(True))),
+                 ("nav", "Time zone", st["tz"].replace("_", " "), lambda: self.open_page("timezone")),
+                 ("toggle", "24-hour clock", "", bool(uc.get("clock_24h", True)),
+                  lambda: self.ucfg_set("clock_24h", not self.ucfg.get("clock_24h", True))),
+                 ("info", "Clock set by", st["clock_src"]),
+                 ("section", "WEATHER (LANDSCAPE HOME)"),
+                 ("choice", "Units", [("°C  KM/H", "metric"), ("°F  MPH", "imperial")],
+                  self.weather.units() if self.weather else "metric",
+                  lambda v: self.set_units(v)),
+                 ("info", "Location", self.weather_location_text()),
+                 ("nav", "Find location and update now", "", self.weather_now),
+                 ("section", "STORAGE"),
+                 ("info", "Internal", st["internal"]),
+                 ("info", "SD card", st["sd"]),
+                 ("section", "ABOUT"),
+                 ("nav", "About this tablet", "", lambda: self.open_page("about"))]
+        return rows
+
+    def about_rows(self):
+        def first(path, key):
+            for line in read(path).splitlines():
+                if line.startswith(key):
+                    return line.split(":", 1)[1].strip()
+            return "?"
+        serial = re.search(r"androidboot\.serialno=(\S+)", read("/proc/cmdline"))
+        up = int(float(read("/proc/uptime", "0").split()[0] or 0))
+        mem_t = first("/proc/meminfo", "MemTotal").split()[0]
+        mem_a = first("/proc/meminfo", "MemAvailable").split()[0]
+        ip = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", run([sbin("ip"), "-4", "addr", "show", "wlan0"]))
+        cur = read("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
+        mx = read("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")
+        cpu = "4 x Cortex-A7"
+        if cur.isdigit() and mx.isdigit():
+            cpu += ", %d of max %d MHz" % (int(cur) // 1000, int(mx) // 1000)
+        mem = "?"
+        if mem_t.isdigit() and mem_a.isdigit():
+            mem = "%d MB free of %d MB" % (int(mem_a) // 1024, int(mem_t) // 1024)
+        rows = [("section", "TABLET"),
+                ("info", "Model", "MiTAC N564"),
+                ("info", "Serial number", serial.group(1) if serial else "?"),
+                ("info", "Processor", cpu),
+                ("info", "Memory", mem),
+                ("section", "SOFTWARE"),
+                ("info", "Debian", read("/etc/debian_version") or "?"),
+                ("info", "Kernel", os.uname().release),
+                ("info", "Up for", str(datetime.timedelta(seconds=up))),
+                ("section", "NETWORK"),
+                ("info", "Wi-Fi address", ip.group(1) if ip else "not connected"),
+                ("info", "Wi-Fi MAC", read("/sys/class/net/wlan0/address") or "?")]
+        return rows
+
+    def tz_rows(self):
+        if not hasattr(self, "zones"):
+            zones = set()
+            for line in read("/usr/share/zoneinfo/zone1970.tab").splitlines():
+                f = line.split("\t")
+                if len(f) >= 3 and not line.startswith("#"):
+                    zones.add(f[2])
+            self.zones = sorted(zones) + ["UTC"]
+        cur = self.sstate.get("tz", "")
+        rows = [("section", "TAP TO CHOOSE")]
+        for z in self.zones:
+            region, _, city = z.rpartition("/")
+            rows.append(("zone", city.replace("_", " ") or z, region.replace("_", " "), z == cur,
+                         lambda z=z: self.set_timezone(z)))
+        return rows
+
+    def weather_location_text(self):
+        loc = self.weather_view()[0]
+        if not loc:
+            return "no GPS fix yet"
+        return "%s, %s" % (loc.get("place") or "?", fmt_latlon(loc["lat"], loc["lon"]))
+
+    def set_units(self, v):
+        self.ucfg_set("units", v)
+        if self.weather:
+            self.weather.force = True
+            self.weather.wanted.set()
+        self.dirty = True
+
+    def weather_now(self):
+        if self.weather:
+            self.weather.got_fix = False     # take a new GPS fix, then download
+            self.weather.force = True
+            self.weather.wanted.set()
+        self.say("LOOKING FOR GPS, THEN WEATHER")
+
+    def clock_fmt(self, seconds=False):
+        if self.ucfg.get("clock_24h", True):
+            return "%H:%M:%S" if seconds else "%H:%M"
+        return "%I:%M:%S %p" if seconds else "%I:%M"
+
+    # settings actions
+
+    def open_settings(self):
+        self.open_page("settings")
+
+    def open_page(self, name):
+        self.read_settings_state()
+        self.page_stack = getattr(self, "page_stack", [])
+        if self.page:
+            self.page_stack.append((self.page, self.pscroll))
+        self.page, self.pscroll = name, 0
+        if name == "timezone":
+            # start with the current zone in view
+            rows = self.tz_rows()
+            idx = next((i for i, r in enumerate(rows) if r[0] == "zone" and r[3]), 0)
+            self.pscroll = max(0, int((44 + (idx - 1) * 60 - 3 * 60) * self.s))   # section + rows above
+        self.dirty = True
+
+    def page_back(self):
+        if getattr(self, "page_stack", None):
+            self.page, self.pscroll = self.page_stack.pop()
+        else:
+            self.page = None
+        self.read_settings_state()
+        self.dirty = True
+
+    def set_radio(self, kind, on):
+        if self.helper("radio", kind, "on" if on else "off"):
+            time.sleep(0.3)
+            self.read_settings_state()
+            self.t_slow = 0
+        self.dirty = True
+
+    def set_screen_off(self, v):
+        self.ucfg_set("screen_off", v)
+        self.restart_idle()
+        self.dirty = True
+
+    def restart_idle(self):
+        if self.args.demo:
+            return
+        run(["pkill", "-x", "swayidle"])
+        spawn(["swaymsg", "exec", "n564-idle"])
+
+    def set_timezone(self, zone):
+        if self.helper("timezone", zone):
+            time.tzset()
+            self.say("TIME ZONE: " + zone.replace("_", " ").upper())
+            self.page_back()
+
+    def toggle_lowpower(self):
+        on = not self.sstate["lowpower"]
+        if not self.helper("lowpower", "on" if on else "off"):
+            return
+        b = brightness_get()
+        if on:
+            self.ucfg_set("bright_before_lowpower", b)
+            if b is not None and b > LOWPOWER_BRIGHT:
+                brightness_set(LOWPOWER_BRIGHT)
+                spawn(["n564-backlight", "set", str(brightness_raw(LOWPOWER_BRIGHT))])
+        else:
+            prev = self.ucfg.get("bright_before_lowpower")
+            if prev and b is not None and prev > b:
+                brightness_set(prev)
+                spawn(["n564-backlight", "set", str(brightness_raw(prev))])
+        self.restart_idle()
+        self.read_settings_state()
+        self.bright = brightness_get()
+        self.say("LOW POWER MODE ON" if on else "LOW POWER MODE OFF")
+
+    def test_sound(self):
+        for cmd in (["pw-play", "/usr/share/sounds/alsa/Front_Center.wav"],
+                    ["aplay", "-q", "/usr/share/sounds/alsa/Front_Center.wav"]):
+            if which(cmd[0]) and os.path.exists(cmd[-1]):
+                spawn(cmd)
+                return
+        self.say("NO TEST SOUND FILE")
+
+    # settings drawing
+
+    def draw_page(self):
+        pg, s = self.pg, self.s
+        pad = self.pad
+        head = pg.Rect(pad, pad, self.W - 2 * pad, int(64 * s))
+        back = pg.Rect(head.left, head.top, head.height, head.height)
+        pg.draw.rect(self.screen, PANEL_HI if self.pressed("page-back") else PANEL, back)
+        pg.draw.rect(self.screen, LINE, back, 1)
+        k = int(12 * s)
+        pg.draw.lines(self.screen, TEXT, False, [(back.centerx + k * 0.4, back.centery - k),
+                                                (back.centerx - k * 0.5, back.centery),
+                                                (back.centerx + k * 0.4, back.centery + k)], max(3, int(4 * s)))
+        self.hit(back, self.page_back, key="page-back")
+        title = {"settings": "SETTINGS", "timezone": "TIME ZONE", "about": "ABOUT"}.get(self.page, "")
+        self.text(title, "mono", 18, TEXT, (back.right + int(18 * s), head.centery), "midleft", track=3)
+        if self.page == "settings":
+            rows = self.setting_rows()
+        elif self.page == "timezone":
+            rows = self.tz_rows()
+        else:
+            rows = self.about_rows()
+        area = pg.Rect(pad, head.bottom + pad, self.W - 2 * pad, self.H - head.bottom - 2 * pad)
+        self.r_page = area
+        heights = {"section": 44, "toggle": 72, "nav": 64, "info": 60, "choice": 112, "slider": 80, "zone": 60}
+        total = sum(int(heights[r[0]] * s) for r in rows)
+        self.page_h = total
+        self.pscroll = max(0, min(self.pscroll, max(0, total - area.height)))
+        self.screen.set_clip(area)
+        y = area.top - self.pscroll
+        w = area.width - int(10 * s)
+        for i, r in enumerate(rows):
+            h = int(heights[r[0]] * s)
+            rect = pg.Rect(area.left, y, w, h)
+            y += h
+            if rect.bottom < area.top or rect.top > area.bottom:
+                continue
+            self.draw_row(r, rect, area, i)
+        self.screen.set_clip(None)
+        if total > area.height:
+            bar_h = max(int(40 * s), int(area.height * area.height / total))
+            by = area.top + int((area.height - bar_h) * self.pscroll / max(1, total - area.height))
+            pg.draw.rect(self.screen, LINE, (area.right - max(3, int(4 * s)), by, max(3, int(4 * s)), bar_h))
+
+    def draw_row(self, r, rect, clip, i):
+        pg, s = self.pg, self.s
+        kind = r[0]
+        key = "row%d" % i
+        if kind == "section":
+            t = self.text(r[1], "mono", 13, DIM, (rect.left + int(2 * s), rect.bottom - int(12 * s)),
+                          "bottomleft", track=2)
+            pg.draw.line(self.screen, LINE, (t.right + int(10 * s), t.centery), (rect.right, t.centery), 1)
+            return
+        if kind != "slider":
+            if self.pressed(key):
+                pg.draw.rect(self.screen, PANEL_HI, rect)
+            pg.draw.line(self.screen, (24, 29, 35), (rect.left, rect.bottom - 1), (rect.right, rect.bottom - 1), 1)
+        x = rect.left + int(10 * s)
+        if kind == "toggle":
+            _, label, sub, on, cb = r
+            sw = pg.Rect(0, 0, int(64 * s), int(34 * s))
+            sw.midright = (rect.right - int(10 * s), rect.centery)
+            room = sw.left - x - int(12 * s)
+            self.text(self.fit(label, "sans", 19, room), "sans", 19, TEXT, (x, rect.top + int(12 * s)))
+            if sub:
+                self.text(self.fit(sub, "mono", 12, room), "mono", 12, DIM, (x, rect.bottom - int(12 * s)),
+                          "bottomleft")
+            pg.draw.rect(self.screen, ACCENT if on else BG, sw, border_radius=sw.height // 2)
+            pg.draw.rect(self.screen, ACCENT if on else LINE, sw, 2, border_radius=sw.height // 2)
+            kn = sw.height // 2 - max(3, int(4 * s))
+            pg.draw.circle(self.screen, BG if on else DIM,
+                           (sw.right - sw.height // 2 if on else sw.left + sw.height // 2, sw.centery), kn)
+            self.hit(rect, cb, key=key, clip=clip)
+        elif kind == "nav":
+            _, label, value, cb = r
+            k = int(9 * s)
+            cx = rect.right - int(18 * s)
+            pg.draw.lines(self.screen, DIM, False, [(cx - k * 0.5, rect.centery - k), (cx + k * 0.5, rect.centery),
+                                                    (cx - k * 0.5, rect.centery + k)], max(2, int(3 * s)))
+            t = self.text(label, "sans", 19, TEXT, (x, rect.centery), "midleft")
+            if value:
+                room = cx - t.right - int(30 * s)
+                self.text(self.fit(value, "mono", 13, room), "mono", 13, DIM,
+                          (cx - int(18 * s), rect.centery), "midright")
+            self.hit(rect, cb, key=key, clip=clip)
+        elif kind == "info":
+            _, label, value = r
+            t = self.text(label, "sans", 18, DIM, (x, rect.centery), "midleft")
+            room = rect.right - t.right - int(30 * s)
+            self.text(self.fit(str(value), "mono", 14, room), "mono", 14, TEXT,
+                      (rect.right - int(10 * s), rect.centery), "midright")
+        elif kind == "choice":
+            _, label, options, cur, cb = r
+            self.text(label, "sans", 19, TEXT, (x, rect.top + int(12 * s)))
+            n = len(options)
+            gap = int(6 * s)
+            bw = (rect.width - 2 * int(10 * s) - gap * (n - 1)) / n
+            top = rect.top + int(46 * s)
+            for j, (olabel, val) in enumerate(options):
+                br = pg.Rect(int(x + j * (bw + gap)), top, int(bw), int(52 * s))
+                ok = "%s-%d" % (key, j)
+                sel = val == cur
+                pg.draw.rect(self.screen, ACCENT if sel else (PANEL_HI if self.pressed(ok) else BG), br)
+                pg.draw.rect(self.screen, ACCENT if sel else LINE, br, 1)
+                self.text(olabel, "mono", 13, BG if sel else TEXT, br.center, "center")
+                self.hit(br, lambda v=val: cb(v), key=ok, clip=clip)
+        elif kind == "slider":
+            _, name, label = r
+            self.text(label, "sans", 19, TEXT, (x, rect.top + int(4 * s)))
+            sr = pg.Rect(rect.left, rect.top + int(30 * s), rect.width, int(46 * s))
+            if name == "volume":
+                ok = self.vol is not None
+                self.draw_slider(sr, "volume", "speaker", self.vol if ok else 0,
+                                 "MUTED" if self.muted else (f"{int(round(self.vol * 100))}%" if ok else "NO AUDIO"),
+                                 muted=self.muted or not ok, on_icon=self.toggle_mute if ok else None)
+            else:
+                self.draw_slider(sr, "bright", "sun", self.bright or 0, f"{int(round((self.bright or 0) * 100))}%")
+        elif kind == "zone":
+            _, city, region, cur, cb = r
+            if cur:
+                pg.draw.rect(self.screen, ACCENT, (rect.left, rect.top + 8, max(3, int(4 * s)), rect.height - 16))
+            t = self.text(city, "sans", 19, ACCENT if cur else TEXT, (x + int(6 * s), rect.centery), "midleft")
+            if region:
+                self.text(region.upper(), "mono", 12, DIM, (rect.right - int(10 * s), rect.centery), "midright",
+                          track=1)
+            self.hit(rect, cb, key=key, clip=clip)
+
+    # -- input
+
+    def find_hit(self, pos):
+        for r, cb, long_cb, key in reversed(self.hits):
+            if r.collidepoint(pos):
+                self.log("hit", pos, key)
+                return r, cb, long_cb, key
+        self.log("miss", pos)
+        return None
+
+    def down(self, pos):
+        if not self.modal:
+            for name, r in getattr(self, "slider_rects", {}).items():
+                if r.inflate(0, int(10 * self.s)).collidepoint(pos):
+                    self.slider = name
+                    self.slider_set(name, pos[0])
+                    return
+        h = self.find_hit(pos)
+        region = self.r_page if self.page else self.r_list
+        self.press = {"pos": pos, "t": time.monotonic(),
+                      "scroll": self.pscroll if self.page else self.scroll, "moved": False,
+                      "hit": h, "key": h[3] if h else None, "long_done": False,
+                      "in_list": region is not None and region.collidepoint(pos) and not self.modal}
+        self.dirty = True
+
+    def move(self, pos):
+        if self.slider:
+            self.slider_set(self.slider, pos[0])
+            return
+        p = self.press
+        if not p:
+            return
+        dx, dy = pos[0] - p["pos"][0], pos[1] - p["pos"][1]
+        if not p["moved"] and abs(dx) + abs(dy) > 14 * self.s:
+            p["moved"] = True
+            self.dirty = True
+        if p["moved"] and p["in_list"]:
+            if self.page:
+                self.pscroll = max(0, min(p["scroll"] - dy, max(0, self.page_h - self.r_page.height)))
+            else:
+                self.scroll = max(0, min(p["scroll"] - dy, max(0, self.content_h - self.r_list.height)))
+            self.dirty = True
+
+    def up(self, pos):
+        if self.slider:
+            self.slider_set(self.slider, pos[0], final=True)
+            self.slider = None
+            self.t_fast = time.monotonic()
+            return
+        p, self.press = self.press, None
+        self.dirty = True
+        if not p or p["moved"] or p["long_done"] or not p["hit"]:
+            return
+        r, cb, _, _ = p["hit"]
+        if r.collidepoint(pos) and cb:
+            cb()
+
+    def check_long_press(self):
+        p = self.press
+        if p and not p["moved"] and not p["long_done"] and p["hit"] and p["hit"][2]:
+            if time.monotonic() - p["t"] > 0.6:
+                p["long_done"] = True
+                p["hit"][2]()
+                self.dirty = True
+
+    def log(self, *a):
+        if self.logf:
+            try:
+                ws = self.pg.display.get_window_size()
+            except Exception:
+                ws = None
+            self.logf.write(f"{time.monotonic():.2f} surf={self.W}x{self.H} win={ws} " +
+                            " ".join(str(x) for x in a) + "\n")
+            self.logf.flush()
+
+    def handle(self, ev):
+        pg = self.pg
+        if self.logf and ev.type not in (pg.NOEVENT,):
+            name = pg.event.event_name(ev.type)
+            d = {k: v for k, v in ev.__dict__.items() if k in ("x", "y", "pos", "button", "touch", "w", "h", "size")}
+            self.log(name, d)
+        if ev.type == pg.QUIT:
+            return False
+        if ev.type in (pg.VIDEORESIZE, getattr(pg, "WINDOWSIZECHANGED", -1)):
+            self.screen = pg.display.get_surface()
+            self.layout()
+        elif ev.type == getattr(pg, "WINDOWFOCUSGAINED", -1):
+            self.focused = True
+            self.t_fast = 0
+            self.dirty = True
+            if not self.args.windowed and not self.args.demo:
+                spawn(["swaymsg", f"[pid={os.getpid()}] fullscreen enable"])
+        elif ev.type == getattr(pg, "WINDOWFOCUSLOST", -1):
+            self.focused = False
+            self.press = None
+            self.slider = None
+        elif ev.type in (getattr(pg, "WINDOWEXPOSED", -1), pg.VIDEOEXPOSE):
+            self.dirty = True
+        elif ev.type == pg.FINGERDOWN:
+            self.down((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.FINGERMOTION:
+            self.move((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.FINGERUP:
+            self.up((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.MOUSEBUTTONDOWN and not getattr(ev, "touch", False):
+            if ev.button == 1:
+                self.down(ev.pos)
+            elif ev.button in (4, 5):
+                d = (-60 if ev.button == 4 else 60) * self.s
+                if self.page:
+                    self.pscroll += d
+                else:
+                    self.scroll += d
+                self.dirty = True
+        elif ev.type == pg.MOUSEMOTION and not getattr(ev, "touch", False) and ev.buttons[0]:
+            self.move(ev.pos)
+        elif ev.type == pg.MOUSEBUTTONUP and not getattr(ev, "touch", False) and ev.button == 1:
+            self.up(ev.pos)
+        elif ev.type == pg.KEYDOWN and ev.key == pg.K_ESCAPE:
+            if self.modal:
+                self.close_modal()
+            elif self.page:
+                self.page_back()
+        return True
+
+    def loop(self):
+        pg = self.pg
+        minute = time.localtime().tm_min
+        if not self.args.windowed:
+            self.draw()
+            place_self(os.getpid())
+            # the top bar starts only now, so it never shows before the home screen
+            if not run(["pgrep", "-x", "waybar"]).strip():
+                spawn(["swaymsg", "exec", "waybar"])
+            self.watcher = SwayWatcher(self)
+            self.watcher.start()
+        last_idle_check = time.monotonic()
+        while True:
+            busy = self.press is not None or self.slider is not None
+            ev = pg.event.wait(50 if busy else 400)
+            if POWER_MENU.is_set():
+                POWER_MENU.clear()
+                swaymsg(f"workspace {HOME_WS}")
+                self.page = None
+                self.open_power()
+            evs = ([ev] if ev.type != pg.NOEVENT else []) + pg.event.get()
+            for e in evs:
+                if not self.handle(e):
+                    return
+            self.check_long_press()
+            if self.focused and not busy and self.refresh():
+                self.dirty = True
+            elif (not self.focused and not self.args.windowed and
+                  time.monotonic() - last_idle_check > 3):
+                # every app closed: come back instead of leaving an empty screen
+                last_idle_check = time.monotonic()
+                starting = time.monotonic() - getattr(self, "launched_t", -99) < 30
+                if not starting and not sway_windows(os.getpid()):
+                    swaymsg(f"workspace {HOME_WS}")
+            m = time.localtime().tm_min
+            if m != minute:
+                minute = m
+                self.dirty = True
+            if self.toast and time.monotonic() - self.toast_t > 2.5:
+                self.toast = None
+                self.dirty = True
+            if self.dirty:
+                self.draw()
+
+
+POWER_MENU = threading.Event()      # set by SIGUSR1 from n564-powerkey (power key held)
+
+
+def main():
+    # first thing: SIGUSR1's default action would end the launcher
+    signal.signal(signal.SIGUSR1, lambda *_: POWER_MENU.set())
+    ap = argparse.ArgumentParser(description="N564 touch launcher")
+    ap.add_argument("--windowed", metavar="WxH")
+    ap.add_argument("--demo", action="store_true", help="made-up apps and state")
+    ap.add_argument("--screenshot", metavar="PNG", help="draw one frame to a file and exit")
+    ap.add_argument("--size", default="600x938", help="size for --screenshot")
+    ap.add_argument("--page", help="with --screenshot: settings, timezone or about")
+    ap.add_argument("--log", metavar="FILE", help="write input events to FILE (touch debugging)")
+    args = ap.parse_args()
+
+    if not args.screenshot and not args.windowed:
+        pid = running_pid()
+        if pid:
+            # already running: bring it to the front
+            subprocess.run(["swaymsg", f"workspace {HOME_WS}"], capture_output=True)
+            subprocess.run(["swaymsg", f"[pid={pid}] focus"], capture_output=True)
+            return
+        try:
+            with open(PIDFILE, "w") as f:
+                f.write(str(os.getpid()))
+        except OSError:
+            pass
+
+    app = Launcher(args)
+    if args.screenshot:
+        if args.page:
+            app.open_page(args.page)
+        app.draw()
+        app.pg.image.save(app.screen, args.screenshot)
+        return
+    try:
+        app.loop()
+    finally:
+        try:
+            if running_pid() is None and open(PIDFILE).read().strip() == str(os.getpid()):
+                os.remove(PIDFILE)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

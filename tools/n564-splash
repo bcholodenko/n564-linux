@@ -1,0 +1,392 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Show, back up and replace the boot splash of the MiTAC N564.
+
+The stock (Qualcomm LK) bootloader draws the picture in the "splash"
+partition at power-on; Linux keeps it on screen until the desktop starts.
+Format (Qualcomm logo_gen): a 512-byte header
+    "SPLASH!!", u32 width, u32 height, u32 type (0 raw, 1 RLE24), u32 blocks
+followed by the picture: rows of B,G,R bytes (type 0), or run-length coded.
+This tool always writes type 0 (uncompressed, the simplest the bootloader
+reads), keeps the width/height of the existing header, and backs up the
+original partition before the first write.
+
+  n564-splash info                     what is in the partition now
+  n564-splash save current.png         the current splash as a PNG
+  sudo n564-splash set picture.png     write a new splash (fitted, black bars)
+  sudo n564-splash default             write the built-in splash (glowing topo lines)
+  sudo n564-splash restore             put the original back (from the backup)
+  n564-splash make out.png             only make the default splash as a PNG
+  sudo n564-splash utlogo              write MiTAC's boot logo (see below)
+  sudo n564-splash utlogo --remove     take it off again (back to "android")
+
+MiTAC's bootloader does not use the splash partition for its logo. It loads
+/Pic/UT/utlogo_h.bmp from the ext4 "reserved" partition (utlogo_v.bmp on
+board subtype 11 when a portrait flag is set), checks for "BM", reads the
+width/height at offsets 18/22 and copies 24-bit bottom-up pixels from offset
+54, centred on the 600x1024 framebuffer. utlogo writes both files, 600x1024.
+
+Options: --device PATH (default /dev/disk/by-partlabel/splash),
+         --swap (if red and blue come out swapped), --fill (crop to fill
+         instead of fitting).
+"""
+import argparse
+import os
+import struct
+import sys
+
+DEVICE = "/dev/disk/by-partlabel/splash"
+BACKUP = "/var/backups/n564-splash-original.img"
+MAGIC = b"SPLASH!!"
+PANEL = (600, 1024)                  # kd070d57, native portrait
+
+
+def die(msg):
+    print("n564-splash: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def need_pil():
+    try:
+        from PIL import Image  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError:
+        die("needs Pillow and numpy: sudo apt install python3-pil python3-numpy")
+
+
+def dev_size(path):
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        return f.tell()
+
+
+def check_device(path):
+    real = os.path.realpath(path)
+    if path == DEVICE:
+        if not os.path.exists(path):
+            die("no partition labelled 'splash' (%s)" % path)
+        # make sure the label really points at the splash partition
+        name = os.path.basename(real)
+        label = None
+        try:
+            with open("/sys/class/block/%s/uevent" % name) as f:
+                for line in f:
+                    if line.startswith("PARTNAME="):
+                        label = line.strip().split("=", 1)[1]
+        except OSError:
+            pass
+        if label not in (None, "splash"):
+            die("%s is labelled %r, not 'splash'; refusing" % (real, label))
+    return real
+
+
+def read_header(path):
+    with open(path, "rb") as f:
+        h = f.read(512)
+    if len(h) < 512 or h[:8] != MAGIC:
+        return None
+    w, hgt, typ, blocks = struct.unpack("<IIII", h[8:24])
+    return {"width": w, "height": hgt, "type": typ, "blocks": blocks}
+
+
+def decode(path, hd, swap=False):
+    """-> PIL image of the current splash (raw, or RLE24 as logo_gen writes)."""
+    from PIL import Image
+    w, h = hd["width"], hd["height"]
+    with open(path, "rb") as f:
+        f.seek(512)
+        data = f.read(hd["blocks"] * 512 if hd["blocks"] else w * h * 3)
+    if hd["type"] == 0:
+        px = data[:w * h * 3]
+    elif hd["type"] == 1:
+        out = bytearray()
+        i = 0
+        need = w * h * 3
+        while len(out) < need and i < len(data):
+            c = data[i]
+            n = (c & 0x7F) + 1
+            if c & 0x80:                       # a run of one colour
+                out += data[i + 1:i + 4] * n
+                i += 4
+            else:                              # n literal pixels
+                out += data[i + 1:i + 1 + 3 * n]
+                i += 1 + 3 * n
+        if len(out) < need:
+            raise ValueError("RLE data ended early")
+        px = bytes(out[:need])
+    else:
+        raise ValueError("unknown splash type %d" % hd["type"])
+    img = Image.frombytes("RGB", (w, h), px)
+    if not swap:                               # stored as B,G,R
+        b, g, r = img.split()
+        img = Image.merge("RGB", (r, g, b))
+    return img
+
+
+def encode(img, size, swap=False, fill=False):
+    from PIL import Image, ImageOps
+    img = img.convert("RGB")
+    if fill:
+        img = ImageOps.fit(img, size, Image.LANCZOS)
+    else:
+        img = ImageOps.pad(img, size, Image.LANCZOS, color=(0, 0, 0))
+    if not swap:
+        r, g, b = img.split()
+        img = Image.merge("RGB", (b, g, r))
+    body = img.tobytes()
+    blocks = (len(body) + 511) // 512
+    head = MAGIC + struct.pack("<IIII", size[0], size[1], 0, blocks)
+    return head.ljust(512, b"\0") + body.ljust(blocks * 512, b"\0")
+
+
+def backup(dev):
+    if os.path.exists(BACKUP):
+        return
+    os.makedirs(os.path.dirname(BACKUP), exist_ok=True)
+    with open(dev, "rb") as f, open(BACKUP + ".tmp", "wb") as o:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            o.write(b)
+    os.replace(BACKUP + ".tmp", BACKUP)
+    print("original splash partition saved to " + BACKUP)
+
+
+def write(dev, data):
+    if len(data) > dev_size(dev):
+        die("image (%d bytes) does not fit the partition (%d bytes)" % (len(data), dev_size(dev)))
+    with open(dev, "r+b") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    # read back
+    with open(dev, "rb") as f:
+        if f.read(len(data)) != data:
+            die("read-back does not match what was written")
+
+
+def _fbm(np, h, w, seed, base, octaves):
+    r = np.random.default_rng(seed)
+    out = np.zeros((h, w))
+    ky = np.fft.fftfreq(h)[:, None]
+    kx = np.fft.fftfreq(w)[None, :]
+    k = np.hypot(kx, ky)
+    for o in range(octaves):
+        s = 2.0 ** o
+        noise = np.fft.fft2(r.standard_normal((h, w)))
+        out += np.real(np.fft.ifft2(noise * np.exp(-(k * base / s) ** 2))) / s ** 2.2
+    out -= out.min()
+    return out / out.max()
+
+
+# marching squares: for each of the 16 corner cases, the cell edges joined
+# (0 top, 1 right, 2 bottom, 3 left)
+_SEGS = {1: [(3, 2)], 2: [(2, 1)], 3: [(3, 1)], 4: [(0, 1)], 5: [(3, 0), (2, 1)],
+         6: [(0, 2)], 7: [(3, 0)], 8: [(3, 0)], 9: [(0, 2)], 10: [(0, 1), (3, 2)],
+         11: [(0, 1)], 12: [(3, 1)], 13: [(2, 1)], 14: [(3, 2)]}
+
+
+def _contours(np, E, level):
+    """Line segments (N, 4) [x0, y0, x1, y1] in grid units for one level."""
+    _SEG_A = np.full((16, 2), -1, np.int8)
+    _SEG_B = np.full((16, 2), -1, np.int8)
+    for _c, _ss in _SEGS.items():
+        for _i, (_a, _b) in enumerate(_ss):
+            _SEG_A[_c, _i], _SEG_B[_c, _i] = _a, _b
+    if not np.isfinite(E).all():
+        E = np.nan_to_num(E, nan=-1e9)
+    tl, tr, br, bl = E[:-1, :-1], E[:-1, 1:], E[1:, 1:], E[1:, :-1]
+    case = ((tl > level).astype(np.int8) * 8 + (tr > level) * 4 +
+            (br > level) * 2 + (bl > level) * 1)
+    mask = (case > 0) & (case < 15)
+    if not mask.any():
+        return np.zeros((0, 4))
+    rows, cols = np.nonzero(mask)
+    c = case[rows, cols]
+    t, r_, b, l_ = tl[rows, cols], tr[rows, cols], br[rows, cols], bl[rows, cols]
+
+    def frac(a, bb):
+        d = bb - a
+        with np.errstate(divide="ignore", invalid="ignore"):
+            f = np.where(np.abs(d) > 1e-9, (level - a) / d, 0.5)
+        return np.clip(f, 0, 1)
+    # point on each edge (x, y) relative to the cell's top-left corner
+    ex = np.stack([frac(t, r_), np.ones_like(t), frac(l_, b), np.zeros_like(t)], 1)
+    ey = np.stack([np.zeros_like(t), frac(r_, b), np.ones_like(t), frac(t, l_)], 1)
+    out = []
+    for slot in (0, 1):
+        ea = _SEG_A[c, slot]
+        eb = _SEG_B[c, slot]
+        ok = ea >= 0
+        if not ok.any():
+            continue
+        k = np.nonzero(ok)[0]
+        ia, ib = ea[k].astype(np.int64), eb[k].astype(np.int64)
+        x0 = cols[k] + ex[k, ia]
+        y0 = rows[k] + ey[k, ia]
+        x1 = cols[k] + ex[k, ib]
+        y1 = rows[k] + ey[k, ib]
+        out.append(np.stack([x0, y0, x1, y1], 1))
+    return np.concatenate(out) if out else np.zeros((0, 4))
+
+
+def make_default(size=PANEL):
+    """Glowing topographic contour lines on near-black, darker at the edges.
+    Procedural (fixed seed), so every tablet gets the same picture."""
+    import numpy as np
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+    W, H = size
+    S = 3                                       # supersample
+    n = 150 if W <= H else 256
+    E = _fbm(np, int(n * H / W), n, seed=11, base=420, octaves=4)
+    img = Image.new("RGB", (W * S, H * S), (5, 8, 9))
+    d = ImageDraw.Draw(img)
+    k = W * S / (n - 1)
+    for i, lv in enumerate(np.linspace(0.04, 0.96, 34)):
+        index = i % 5 == 0                      # every fifth line brighter
+        col = (64, 196, 146) if index else (24, 70, 58)
+        for x0, y0, x1, y1 in _contours(np, E, lv):
+            d.line((x0 * k, y0 * k, x1 * k, y1 * k), fill=col, width=(3 if index else 2) * S // 2)
+    g = img.filter(ImageFilter.GaussianBlur(6 * S))
+    img = ImageChops.add(img, Image.eval(g, lambda v: int(v * 0.8)))
+    a = np.asarray(img).astype(float)
+    h, w = a.shape[:2]
+    y, x = np.mgrid[0:h, 0:w]
+    r = np.hypot((x - w / 2) / (w / 2), (y - h / 2) / (h / 2)) / 1.3
+    a *= np.clip(1 - 0.7 * r ** 2.4, 0, 1)[..., None]
+    img = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+    return img.resize((W, H), Image.LANCZOS)
+
+
+def _mount_part(label):
+    """-> (mountpoint, was_mounted). Mounts /dev/disk/by-partlabel/<label> read-write."""
+    import subprocess
+    dev = os.path.realpath("/dev/disk/by-partlabel/" + label)
+    for line in open("/proc/mounts"):
+        f = line.split()
+        if os.path.realpath(f[0]) == dev:
+            if "rw" not in f[3].split(","):
+                subprocess.run(["mount", "-o", "remount,rw", f[1]], check=True)
+            return f[1], True
+    mp = "/run/n564-splash/" + label
+    os.makedirs(mp, exist_ok=True)
+    subprocess.run(["mount", "-o", "rw", dev, mp], check=True)
+    return mp, False
+
+
+def _umount(mp, was):
+    import subprocess
+    os.sync()
+    if not was:
+        subprocess.run(["umount", mp], check=False)
+
+
+def utlogo(parts, remove=False):
+    import shutil
+    for label in parts:
+        try:
+            mp, was = _mount_part(label)
+        except Exception as e:
+            print("%-8s could not mount: %s" % (label, e))
+            continue
+        try:
+            d = os.path.join(mp, "Pic")
+            if remove:
+                if os.path.isdir(d):
+                    shutil.rmtree(d)
+                    print("%-8s removed /Pic" % label)
+                else:
+                    print("%-8s nothing to remove" % label)
+                continue
+            st = os.statvfs(mp)
+            if st.f_bavail * st.f_frsize < 6 << 20:
+                die("%s: less than 6 MB free" % label)
+            os.makedirs(os.path.join(d, "UT"), exist_ok=True)
+            img = make_default(PANEL)
+            for name in ("utlogo_h.bmp", "utlogo_v.bmp"):
+                path = os.path.join(d, "UT", name)
+                img.save(path + ".tmp", "BMP")             # 24-bit, 54-byte header
+                os.replace(path + ".tmp", path)
+            print("%-8s wrote /Pic/UT/utlogo_h.bmp and utlogo_v.bmp (600x1024)" % label)
+        finally:
+            _umount(mp, was)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("cmd", choices=["info", "save", "set", "default", "restore", "make", "utlogo"])
+    ap.add_argument("--parts", default="reserved",
+                    help="partition(s) for utlogo (default: reserved)")
+    ap.add_argument("--remove", action="store_true")
+    ap.add_argument("file", nargs="?")
+    ap.add_argument("--device", default=DEVICE)
+    ap.add_argument("--swap", action="store_true", help="red/blue order swapped")
+    ap.add_argument("--fill", action="store_true", help="crop to fill the screen")
+    a = ap.parse_args()
+
+    if a.cmd == "make":
+        need_pil()
+        make_default().save(a.file or "n564-splash.png")
+        print("wrote", a.file or "n564-splash.png")
+        return
+
+    if a.cmd == "utlogo":
+        if os.geteuid() != 0:
+            die("run with sudo")
+        need_pil()
+        utlogo([p.strip() for p in a.parts.split(",") if p.strip()], a.remove)
+        return
+
+    dev = check_device(a.device)
+    hd = read_header(dev)
+
+    if a.cmd == "info":
+        print("partition %s (%s), %.1f MB" % (a.device, dev, dev_size(dev) / 1e6))
+        if hd:
+            print("splash: %dx%d, %s, %d blocks" % (hd["width"], hd["height"],
+                  {0: "raw", 1: "RLE24"}.get(hd["type"], "type %d" % hd["type"]), hd["blocks"]))
+        else:
+            print("no SPLASH!! header: the bootloader is using its built-in logo")
+        print("backup: " + (BACKUP if os.path.exists(BACKUP) else "none yet"))
+        return
+
+    if a.cmd == "save":
+        need_pil()
+        if not hd:
+            die("the partition holds no splash image")
+        out = a.file or "splash-current.png"
+        decode(dev, hd, a.swap).save(out)
+        print("wrote %s (%dx%d)" % (out, hd["width"], hd["height"]))
+        return
+
+    if os.geteuid() != 0 and a.device == DEVICE:
+        die("run with sudo")
+
+    if a.cmd == "restore":
+        if not os.path.exists(BACKUP):
+            die("no backup at " + BACKUP)
+        with open(BACKUP, "rb") as f:
+            data = f.read()
+        write(dev, data)
+        print("original splash restored")
+        return
+
+    need_pil()
+    from PIL import Image
+    size = (hd["width"], hd["height"]) if hd and hd["width"] and hd["height"] else PANEL
+    if a.cmd == "set":
+        if not a.file:
+            die("which picture? n564-splash set picture.png")
+        img = Image.open(a.file)
+    else:
+        img = make_default(size)
+    data = encode(img, size, a.swap, a.fill)
+    if a.device == DEVICE:
+        backup(dev)
+    write(dev, data)
+    print("new splash written (%dx%d). It shows at the next power-on." % size)
+
+
+if __name__ == "__main__":
+    main()

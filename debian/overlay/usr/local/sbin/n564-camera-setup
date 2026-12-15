@@ -28,15 +28,17 @@ if [ ! -e /dev/dma_heap/system ]; then
 	echo "         Flash n564-debian-boot-v12.img and install n564-modules-v9."
 fi
 
-echo "== app menu entry"
+echo "== app menu entry: Camera (n564-camera)"
+apt-get install -y --no-install-recommends python3-pygame fonts-dejavu-core
 mkdir -p /usr/local/share/applications
-cat > /usr/local/share/applications/n564-photo.desktop <<'EOF'
+rm -f /usr/local/share/applications/n564-photo.desktop
+cat > /usr/local/share/applications/n564-camera.desktop <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Take Photo
-Comment=Rear camera snapshot (saved in ~/Pictures)
-Exec=n564-photo --view
-Icon=camera-photo
+Name=Camera
+Comment=Take photos with the rear camera (saved in ~/Pictures)
+Exec=n564-camera
+Icon=n564-camera
 Terminal=false
 Categories=Graphics;Photography;
 EOF
@@ -44,4 +46,4 @@ EOF
 U=$(getent passwd 1000 | cut -d: -f1)
 [ -n "$U" ] && usermod -aG video "$U" || true
 
-echo "== done. Try:  cam -l   then   n564-photo"
+echo "== done. Open Camera from the home screen, or: n564-photo (command line)"

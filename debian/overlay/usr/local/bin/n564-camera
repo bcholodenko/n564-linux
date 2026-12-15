@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-camera: touch camera app for the MiTAC N564's rear camera.
+
+Full-screen live viewfinder, a big shutter button, photos saved to
+~/Pictures with the date and (when gpsd has a fix) the GPS position in EXIF,
+and a gallery to look through, swipe and delete them.
+
+  n564-camera                  start
+  n564-camera --test           synthetic picture instead of the camera (PC testing)
+  n564-camera --test --screenshot out.png [--size WxH] [--gallery]
+                               draw one frame and exit
+
+The camera runs in a child process (n564-camera --worker): libcamera's simple
+pipeline with the software ISP through GStreamer, as in n564-photo. It sends
+small preview frames to the app and saves full-size (1632x1232) photos. The
+untuned ISP leaves a green cast, so both get per-channel auto levels.
+
+ROT turns the picture by 90 degrees for the way the tablet is held now; each
+orientation is remembered in ~/.config/n564-camera.json.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import queue
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+WIDTH, HEIGHT = 1632, 1232      # sensor mode after the software ISP's trim
+STEP = 4                        # preview = every 4th pixel: 408 x 308
+PREVIEW_FPS = 8
+PICTURES = os.path.expanduser("~/Pictures")
+CONFIG = os.path.expanduser("~/.config/n564-camera.json")
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+TRANSFORM_TO_ORIENT = {"normal": "portrait", "90": "landscape",
+                       "180": "portrait-flipped", "270": "landscape-flipped"}
+# Starting guess for how far to turn the sensor image in each orientation;
+# ROT corrects it once per orientation on a real tablet.
+DEFAULT_ROT = {"portrait": 270, "landscape": 0, "portrait-flipped": 90, "landscape-flipped": 180}
+
+BG = (0, 0, 0)
+PANEL = (15, 19, 24)
+PANEL_HI = (30, 38, 46)
+LINE = (46, 54, 62)
+TEXT = (232, 237, 242)
+DIM = (128, 138, 148)
+ACCENT = (86, 240, 160)
+WARN = (255, 176, 32)
+ALERT = (255, 76, 76)
+
+FONTS = {
+    "sans": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-Medium.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexSansCondensed-Medium.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+    "mono": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexMono-Medium.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexMono-Medium.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
+}
+
+
+# ---- worker (child process) -------------------------------------------------
+
+def levels_luts(np, small):
+    """Per-channel auto levels as lookup tables: stretch each channel between
+    its 1st and 99.5th percentile (removes the green cast and dark offsets),
+    then a mild gamma for the mid-tones."""
+    s = small.reshape(-1, 3)
+    lo = np.percentile(s, 1.0, axis=0)
+    hi = np.percentile(s, 99.5, axis=0)
+    x = np.arange(256, dtype=np.float32)
+    return [(np.clip((x - lo[c]) / max(hi[c] - lo[c], 1.0), 0, 1) ** 0.85 * 255 + 0.5).astype(np.uint8)
+            for c in range(3)]
+
+
+def apply_luts(np, img, luts):
+    out = np.empty_like(img)
+    for c in range(3):
+        out[..., c] = luts[c][img[..., c]]
+    return out
+
+
+class GstSource:
+    ORDER = {"RGB": (0, 1, 2), "BGR": (2, 1, 0), "RGBx": (0, 1, 2), "RGBA": (0, 1, 2),
+             "BGRx": (2, 1, 0), "BGRA": (2, 1, 0), "xRGB": (1, 2, 3), "ARGB": (1, 2, 3),
+             "xBGR": (3, 2, 1), "ABGR": (3, 2, 1)}
+
+    def __init__(self, np):
+        import gi
+        gi.require_version("Gst", "1.0")
+        gi.require_version("GstVideo", "1.0")
+        from gi.repository import Gst, GstVideo
+        self.np, self.Gst, self.GstVideo = np, Gst, GstVideo
+        Gst.init(None)
+        self.pipe = Gst.parse_launch(
+            "libcamerasrc ! video/x-raw,width=%d,height=%d,"
+            "format={ BGR, RGB, BGRx, RGBx, xRGB, xBGR, BGRA, RGBA, ARGB, ABGR } ! "
+            "appsink name=sink max-buffers=1 drop=true sync=false emit-signals=false"
+            % (WIDTH, HEIGHT))
+        self.sink = self.pipe.get_by_name("sink")
+        self.bus = self.pipe.get_bus()
+        self.last = None
+
+    def start(self):
+        if self.pipe.set_state(self.Gst.State.PLAYING) == self.Gst.StateChangeReturn.FAILURE:
+            raise RuntimeError("could not start the camera (is another program using it?)")
+
+    def stop(self):
+        self.pipe.set_state(self.Gst.State.NULL)
+        self.last = None
+
+    def pull(self, timeout):
+        msg = self.bus.pop_filtered(self.Gst.MessageType.ERROR)
+        if msg:
+            err, dbg = msg.parse_error()
+            raise RuntimeError("camera error: %s" % err.message)
+        s = self.sink.emit("try-pull-sample", int(timeout * self.Gst.SECOND))
+        if s is not None:
+            self.last = s
+        return s is not None
+
+    def frame(self, step):
+        """The latest frame as an RGB array, every `step`th pixel."""
+        np, s = self.np, self.last
+        if s is None:
+            return None
+        info = self.GstVideo.VideoInfo.new_from_caps(s.get_caps())
+        order = self.ORDER.get(info.finfo.name)
+        if order is None:
+            raise RuntimeError("unexpected pixel format " + info.finfo.name)
+        buf = s.get_buffer()
+        ok, m = buf.map(self.Gst.MapFlags.READ)
+        if not ok:
+            return None
+        try:
+            bpp = 3 if info.finfo.name in ("RGB", "BGR") else 4
+            stride = info.stride[0]
+            rows = np.frombuffer(m.data, dtype=np.uint8)[:stride * info.height].reshape(info.height, stride)
+            px = rows[:, :info.width * bpp].reshape(info.height, info.width, bpp)
+            return np.ascontiguousarray(px[::step, ::step][:, :, list(order)])
+        finally:
+            buf.unmap(m)
+
+
+class TestSource:
+    """Moving synthetic picture with a green cast, like the real ISP."""
+
+    def __init__(self, np):
+        self.np = np
+        self.t0 = time.monotonic()
+        y, x = np.mgrid[0:HEIGHT, 0:WIDTH]
+        self.base = np.stack([(x * 160 // WIDTH + 30), (y * 140 // HEIGHT + 80),
+                              ((x + y) * 120 // (WIDTH + HEIGHT) + 40)], axis=-1).astype(np.uint8)
+        # an arrow pointing "up" in sensor coordinates, to check ROT
+        self.base[200:900, 760:870] = (230, 240, 230)
+        for i in range(250):
+            self.base[200 + i, 815 - i:815 + i] = (230, 240, 230)
+        self.running = False
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def pull(self, timeout):
+        time.sleep(1 / 15)
+        return self.running
+
+    def frame(self, step):
+        img = self.base[::step, ::step].copy()
+        k = int((time.monotonic() - self.t0) * 40) % img.shape[1]
+        img[:, k:k + max(2, 24 // step)] = (250, 90, 60)
+        return img
+
+
+def exif_for(meta):
+    from PIL import Image
+    ex = Image.Exif()
+    now = meta.get("time") or datetime.datetime.now().strftime("%Y:%m:%d %H:%M:%S")
+    ex[0x010F] = "MiTAC"
+    ex[0x0110] = "N564"
+    ex[0x0131] = "n564-camera"
+    ex[0x0132] = now
+    ex[0x8769] = {0x9003: now, 0x9004: now}
+    lat, lon = meta.get("lat"), meta.get("lon")
+    if lat is not None and lon is not None:
+        def dms(v):
+            v = abs(v)
+            d = int(v)
+            m = int((v - d) * 60)
+            s = round((v - d - m / 60) * 3600, 3)
+            return (float(d), float(m), float(s))
+        gps = {0: b"\x02\x03\x00\x00", 1: "N" if lat >= 0 else "S", 2: dms(lat),
+               3: "E" if lon >= 0 else "W", 4: dms(lon)}
+        if meta.get("alt") is not None:
+            gps[5] = b"\x00" if meta["alt"] >= 0 else b"\x01"
+            gps[6] = round(abs(meta["alt"]), 1)
+        if meta.get("utc"):        # "YYYY-MM-DDTHH:MM:SS..."
+            u = meta["utc"]
+            try:
+                gps[29] = u[0:10].replace("-", ":")
+                gps[7] = (float(u[11:13]), float(u[14:16]), float(u[17:19]))
+            except ValueError:
+                pass
+        ex[0x8825] = gps
+    return ex
+
+
+def worker(test):
+    import numpy as np
+    out = sys.stdout.buffer
+    lock = threading.Lock()
+
+    def send(kind, payload):
+        with lock:
+            out.write(kind + struct.pack("<I", len(payload)) + payload)
+            out.flush()
+
+    cmds = queue.Queue()
+
+    def read_cmds():
+        for line in sys.stdin:
+            cmds.put(line.strip())
+        cmds.put("quit")
+    threading.Thread(target=read_cmds, daemon=True).start()
+
+    try:
+        src = TestSource(np) if test else GstSource(np)
+        src.start()
+    except (ImportError, ValueError) as e:
+        send(b"E", ("camera packages missing (%s): run sudo n564-camera-setup" % e).encode())
+        return
+    except Exception as e:
+        send(b"E", str(e).encode())
+        return
+    send(b"I", b"started")
+    luts, luts_t, prev_t, paused = None, 0.0, 0.0, False
+    while True:
+        try:
+            while True:
+                c = cmds.get_nowait()
+                if c == "quit":
+                    src.stop()
+                    return
+                if c == "pause" and not paused:
+                    src.stop()
+                    paused = True
+                elif c == "resume" and paused:
+                    src.start()
+                    paused = False
+                elif c.startswith("snap "):
+                    meta = json.loads(c[5:])
+                    try:
+                        send(b"S", json.dumps(snap(np, src, meta)).encode())
+                    except Exception as e:
+                        send(b"E", ("photo not saved: %s" % e).encode())
+        except queue.Empty:
+            pass
+        if paused:
+            time.sleep(0.1)
+            continue
+        try:
+            if not src.pull(0.2):
+                continue
+            now = time.monotonic()
+            if now - prev_t < 1.0 / PREVIEW_FPS:
+                continue
+            prev_t = now
+            small = src.frame(STEP)
+            if small is None:
+                continue
+            if luts is None or now - luts_t > 1.0:
+                luts, luts_t = levels_luts(np, small), now
+            small = apply_luts(np, small, luts)
+            h, w = small.shape[:2]
+            send(b"F", struct.pack("<HH", w, h) + small.tobytes())
+        except Exception as e:
+            send(b"E", str(e).encode())
+            time.sleep(1)
+
+
+def snap(np, src, meta):
+    from PIL import Image
+    img = src.frame(1)
+    if img is None:
+        raise RuntimeError("no frame yet")
+    img = apply_luts(np, img, levels_luts(np, img[::4, ::4]))
+    im = Image.fromarray(img, "RGB")
+    rot = int(meta.get("rot", 0)) % 360
+    if rot:
+        im = im.rotate(rot, expand=True)       # counter-clockwise, as pygame
+    os.makedirs(PICTURES, exist_ok=True)
+    path = os.path.join(PICTURES, datetime.datetime.now().strftime("IMG_%Y%m%d_%H%M%S.jpg"))
+    n = 1
+    while os.path.exists(path):
+        path = path[:-4].rsplit("-", 1)[0] + "-%d.jpg" % n
+        n += 1
+    im.save(path + ".part", "JPEG", quality=92, exif=exif_for(meta))
+    os.replace(path + ".part", path)
+    return {"path": path, "gps": meta.get("lat") is not None}
+
+
+# ---- gpsd (for EXIF) ------------------------------------------------------------
+
+class Gps(threading.Thread):
+    """Keep the latest fix from gpsd (localhost:2947); reconnects quietly."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.fix = None
+        self.fix_t = 0.0
+
+    def run(self):
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", 2947), timeout=5) as s:
+                    s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+                    f = s.makefile("r", encoding="utf-8", errors="replace")
+                    s.settimeout(30)
+                    for line in f:
+                        try:
+                            m = json.loads(line)
+                        except ValueError:
+                            continue
+                        if m.get("class") == "TPV" and m.get("mode", 0) >= 2 and "lat" in m:
+                            self.fix = {"lat": m["lat"], "lon": m["lon"],
+                                        "alt": m.get("altHAE", m.get("alt")) if m.get("mode") == 3 else None,
+                                        "utc": m.get("time")}
+                            self.fix_t = time.monotonic()
+            except OSError:
+                pass
+            time.sleep(10)
+
+    def current(self):
+        return self.fix if self.fix and time.monotonic() - self.fix_t < 30 else None
+
+
+# ---- app --------------------------------------------------------------------
+
+def swaymsg(*a):
+    try:
+        return subprocess.run(["swaymsg", *a], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class Camera:
+    def __init__(self, args):
+        import pygame
+        self.pg, self.args = pygame, args
+        os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "n564-camera")
+        os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+        if args.screenshot:
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+        pygame.display.init()
+        pygame.font.init()
+        pygame.display.set_caption("Camera")
+        size = tuple(int(v) for v in args.size.split("x")) if args.screenshot else (600, 1024)
+        self.screen = pygame.display.set_mode(size, 0 if args.screenshot else pygame.RESIZABLE)
+        if not args.screenshot:
+            pygame.mouse.set_visible(False)
+        self.cfg = {"rot": dict(DEFAULT_ROT)}
+        try:
+            self.cfg.update(json.load(open(CONFIG)))
+        except (OSError, ValueError):
+            pass
+        self.fonts, self.tcache = {}, {}
+        self.frame = None           # latest preview (w, h, bytes)
+        self.frame_new = False
+        self.status = "STARTING CAMERA"
+        self.error = None
+        self.saving = False
+        self.flash_t = 0
+        self.toast, self.toast_t = None, 0
+        self.thumb = None
+        self.mode = "camera"
+        self.photos, self.idx, self.view = [], 0, None
+        self.del_armed = 0
+        self.press = None
+        self.hits = []
+        self.dirty = True
+        self.orient = "portrait"
+        self.gps = Gps()
+        if not args.screenshot:
+            self.gps.start()
+        self.layout()
+        self.proc = None
+        if not args.screenshot:
+            self.start_worker()
+
+    # -- worker link
+
+    def start_worker(self):
+        cmd = [sys.executable, os.path.abspath(__file__), "--worker"] + (["--test"] if self.args.test else [])
+        log = open(os.path.join(RUN, "n564-camera.log"), "ab")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+        threading.Thread(target=self.read_worker, daemon=True).start()
+
+    def tell(self, line):
+        try:
+            self.proc.stdin.write((line + "\n").encode())
+            self.proc.stdin.flush()
+        except (OSError, AttributeError):
+            pass
+
+    def read_worker(self):
+        f = self.proc.stdout
+        while True:
+            head = f.read(5)
+            if len(head) < 5:
+                self.error = self.error or "camera process stopped"
+                self.dirty = True
+                return
+            kind, n = head[:1], struct.unpack("<I", head[1:])[0]
+            data = f.read(n)
+            if kind == b"F":
+                w, h = struct.unpack("<HH", data[:4])
+                self.frame = (w, h, data[4:])
+                self.frame_new = True
+                self.status = None
+            elif kind == b"S":
+                r = json.loads(data)
+                self.saving = False
+                name = os.path.basename(r["path"])
+                self.say(("SAVED " + name) + ("  +GPS" if r.get("gps") else ""))
+                self.photos = []
+            elif kind == b"E":
+                self.saving = False
+                self.error = data.decode(errors="replace")
+                self.dirty = True
+            elif kind == b"I":
+                self.status = "WAITING FOR PICTURE"
+                self.dirty = True
+
+    # -- helpers
+
+    def font(self, kind, size):
+        px = max(9, int(size * self.s))
+        if (kind, px) not in self.fonts:
+            path = next((p for p in FONTS[kind] if os.path.exists(p)), None)
+            self.fonts[(kind, px)] = self.pg.font.Font(path, px)
+        return self.fonts[(kind, px)]
+
+    def text(self, s, kind, size, color, pos, anchor="topleft", track=0):
+        key = (s, kind, size, color, track, self.s)
+        surf = self.tcache.get(key)
+        if surf is None:
+            f = self.font(kind, size)
+            if track:
+                gap = max(1, int(track * self.s))
+                gl = [f.render(c, True, color) for c in s]
+                surf = self.pg.Surface((max(1, sum(g.get_width() for g in gl) + gap * (len(gl) - 1)),
+                                        f.get_height()), self.pg.SRCALPHA)
+                x = 0
+                for g in gl:
+                    surf.blit(g, (x, 0))
+                    x += g.get_width() + gap
+            else:
+                surf = f.render(s, True, color)
+            if len(self.tcache) > 300:
+                self.tcache.clear()
+            self.tcache[key] = surf
+        r = surf.get_rect(**{anchor: pos})
+        self.screen.blit(surf, r)
+        return r
+
+    def say(self, msg):
+        self.toast, self.toast_t = msg, time.monotonic()
+        self.dirty = True
+
+    def hit(self, r, cb, key):
+        self.hits.append((self.pg.Rect(r), cb, key))
+
+    def pressed(self, key):
+        return self.press is not None and self.press.get("key") == key
+
+    def button(self, r, label, cb, key, color=TEXT, border=LINE, fill=None):
+        r = self.pg.Rect(r)
+        bg = PANEL_HI if self.pressed(key) else (fill or PANEL)
+        self.pg.draw.rect(self.screen, bg, r)
+        self.pg.draw.rect(self.screen, border, r, 1)
+        self.text(label, "mono", 14, color, r.center, "center", track=1)
+        self.hit(r, cb, key)
+
+    def x_icon(self, cx, cy, s, color):
+        w = max(2, int(s / 4))
+        self.pg.draw.line(self.screen, color, (cx - s, cy - s), (cx + s, cy + s), w)
+        self.pg.draw.line(self.screen, color, (cx - s, cy + s), (cx + s, cy - s), w)
+
+    # -- layout
+
+    def layout(self):
+        self.W, self.H = self.screen.get_size()
+        self.s = max(0.6, min(self.W, self.H) / 600.0)
+        self.landscape = self.W > self.H
+        bar = int(190 * self.s)
+        if self.landscape:
+            self.r_view = self.pg.Rect(0, 0, self.W - bar, self.H)
+            self.r_bar = self.pg.Rect(self.W - bar, 0, bar, self.H)
+        else:
+            self.r_view = self.pg.Rect(0, 0, self.W, self.H - bar)
+            self.r_bar = self.pg.Rect(0, self.H - bar, self.W, bar)
+        self.tcache.clear()
+        self.view = None
+        self.read_orientation()
+        self.dirty = True
+
+    def read_orientation(self):
+        if self.args.screenshot:
+            self.orient = "landscape" if self.landscape else "portrait"
+            return
+        try:
+            out = json.loads(swaymsg("-t", "get_outputs", "-r") or "[]")
+            t = str(out[0].get("transform", "normal"))
+            self.orient = TRANSFORM_TO_ORIENT.get(t, "portrait")
+        except (ValueError, IndexError, KeyError):
+            self.orient = "landscape" if self.landscape else "portrait"
+
+    @property
+    def rot(self):
+        return int(self.cfg["rot"].get(self.orient, DEFAULT_ROT.get(self.orient, 0))) % 360
+
+    # -- drawing
+
+    def draw(self):
+        self.hits = []
+        self.screen.fill(BG)
+        if self.mode == "camera":
+            self.draw_camera()
+        else:
+            self.draw_gallery()
+        if self.toast and time.monotonic() - self.toast_t < 2.5:
+            t = self.font("mono", 15).render(self.toast, True, BG)
+            r = t.get_rect().inflate(int(32 * self.s), int(20 * self.s))
+            r.midtop = (self.W // 2, int((16 if self.mode == "camera" else 70) * self.s))
+            self.pg.draw.rect(self.screen, ACCENT, r)
+            self.screen.blit(t, t.get_rect(center=r.center))
+        self.pg.display.flip()
+        self.dirty = False
+
+    def preview_surface(self):
+        if not self.frame:
+            return None
+        w, h, data = self.frame
+        surf = self.pg.image.frombuffer(data, (w, h), "RGB")
+        if self.rot:
+            surf = self.pg.transform.rotate(surf, self.rot)
+        return surf
+
+    def fit(self, size, box):
+        w, h = size
+        k = min(box.width / w, box.height / h)
+        r = self.pg.Rect(0, 0, int(w * k), int(h * k))
+        r.center = box.center
+        return r
+
+    def draw_camera(self):
+        pg, s = self.pg, self.s
+        surf = self.preview_surface()
+        if surf is not None:
+            r = self.fit(surf.get_size(), self.r_view)
+            self.screen.blit(pg.transform.scale(surf, r.size), r)
+            self.last_preview = surf
+        msg = self.error or self.status
+        if msg:
+            self.text(msg[:60].upper(), "mono", 15, ALERT if self.error else DIM,
+                      self.r_view.center, "center", track=1)
+            if self.error and "packages" not in self.error:
+                self.text("TAP TO RETRY", "mono", 13, DIM,
+                          (self.r_view.centerx, self.r_view.centery + int(30 * s)), "center", track=1)
+                self.hit(self.r_view, self.retry, "retry")
+        if time.monotonic() - self.flash_t < 0.12:
+            self.screen.fill((255, 255, 255), self.r_view)
+        # top-left close, top-right GPS
+        cr = pg.Rect(int(12 * s), int(12 * s), int(64 * s), int(64 * s))
+        pg.draw.rect(self.screen, PANEL_HI if self.pressed("close") else PANEL, cr)
+        pg.draw.rect(self.screen, LINE, cr, 1)
+        self.x_icon(cr.centerx, cr.centery, int(13 * s), TEXT)
+        self.hit(cr, self.quit, "close")
+        fix = self.gps.current() if not self.args.screenshot else {"lat": 1}
+        gx = self.r_view.right - int(12 * s)
+        self.text("GPS" if fix else "NO GPS", "mono", 14, ACCENT if fix else DIM,
+                  (gx, int(30 * s)), "topright", track=2)
+        # control bar
+        b = self.r_bar
+        pg.draw.rect(self.screen, PANEL, b)
+        pg.draw.line(self.screen, LINE, b.topleft if not self.landscape else b.topleft,
+                     b.topright if not self.landscape else b.bottomleft, 1)
+        c = b.center
+        R = int(52 * s)
+        key = "shutter"
+        ring = WARN if self.saving else (ACCENT if not self.pressed(key) else TEXT)
+        pg.draw.circle(self.screen, ring, c, R, max(3, int(5 * s)))
+        pg.draw.circle(self.screen, PANEL_HI if self.pressed(key) or self.saving else TEXT, c, int(R * 0.78))
+        if self.saving:
+            self.text("SAVING", "mono", 12, BG, c, "center", track=1)
+        self.hit(pg.Rect(c[0] - R, c[1] - R, 2 * R, 2 * R).inflate(int(20 * s), int(20 * s)), self.shoot, key)
+        # gallery thumbnail and ROT, either side of the shutter
+        side = int(88 * s)
+        off = int(150 * s)
+        if self.landscape:
+            g_c, r_c = (c[0], c[1] + off), (c[0], c[1] - off)
+        else:
+            g_c, r_c = (c[0] - off, c[1]), (c[0] + off, c[1])
+        gr = pg.Rect(0, 0, side, side)
+        gr.center = g_c
+        pg.draw.rect(self.screen, BG, gr)
+        if self.thumb is not None:
+            t = pg.transform.smoothscale(self.thumb, self.fit(self.thumb.get_size(), gr.inflate(-4, -4)).size)
+            self.screen.blit(t, t.get_rect(center=gr.center))
+        else:
+            self.text("PHOTOS", "mono", 12, DIM, gr.center, "center", track=1)
+        pg.draw.rect(self.screen, TEXT if self.pressed("gallery") else LINE, gr, 2)
+        self.hit(gr, self.open_gallery, "gallery")
+        rr = pg.Rect(0, 0, side, int(side * 0.72))
+        rr.center = r_c
+        self.button(rr, "ROT %d" % self.rot, self.rotate, "rot")
+
+    def draw_gallery(self):
+        pg, s = self.pg, self.s
+        if not self.photos:
+            self.text("NO PHOTOS YET", "mono", 16, DIM, (self.W // 2, self.H // 2), "center", track=2)
+        else:
+            if self.view is None or self.view[0] != self.photos[self.idx]:
+                self.load_view()
+            if self.view and self.view[1] is not None:
+                img = self.view[1]
+                r = self.fit(img.get_size(), self.screen.get_rect())
+                self.screen.blit(img if img.get_size() == r.size else pg.transform.scale(img, r.size), r)
+            elif self.view:
+                self.text("CANNOT OPEN THIS FILE", "mono", 15, ALERT, (self.W // 2, self.H // 2), "center")
+            name = os.path.basename(self.photos[self.idx])
+            self.text(f"{self.idx + 1} / {len(self.photos)}   {name}", "mono", 13, TEXT,
+                      (self.W // 2, int(36 * s)), "center")
+            # delete
+            dr = pg.Rect(0, 0, int(220 * s), int(60 * s))
+            dr.midbottom = (self.W // 2, self.H - int(18 * s))
+            armed = time.monotonic() - self.del_armed < 3
+            self.button(dr, "TAP AGAIN" if armed else "DELETE", self.delete, "delete",
+                        color=ALERT, border=ALERT if armed else LINE)
+            # prev / next arrows
+            for d, cx in ((-1, int(40 * s)), (1, self.W - int(40 * s))):
+                ok = 0 <= self.idx + d < len(self.photos)
+                if ok:
+                    ar = pg.Rect(0, 0, int(64 * s), int(120 * s))
+                    ar.center = (cx, self.H // 2)
+                    col = TEXT if self.pressed("nav%d" % d) else DIM
+                    k = int(14 * s)
+                    pts = [(ar.centerx + d * -k * 0.6, ar.centery - k), (ar.centerx + d * k * 0.6, ar.centery),
+                           (ar.centerx + d * -k * 0.6, ar.centery + k)]
+                    pg.draw.lines(self.screen, col, False, pts, max(3, int(4 * s)))
+                    self.hit(ar, lambda d=d: self.step(d), "nav%d" % d)
+        cr = pg.Rect(int(12 * s), int(12 * s), int(64 * s), int(64 * s))
+        pg.draw.rect(self.screen, PANEL_HI if self.pressed("back") else PANEL, cr)
+        pg.draw.rect(self.screen, LINE, cr, 1)
+        k = int(13 * s)
+        pg.draw.lines(self.screen, TEXT, False, [(cr.centerx + k * 0.4, cr.centery - k),
+                                                (cr.centerx - k * 0.5, cr.centery),
+                                                (cr.centerx + k * 0.4, cr.centery + k)], max(3, int(4 * s)))
+        self.hit(cr, self.close_gallery, "back")
+
+    # -- gallery
+
+    def list_photos(self):
+        files = []
+        for ext in ("*.jpg", "*.jpeg", "*.JPG", "*.png"):
+            files += glob.glob(os.path.join(PICTURES, ext))
+        files = [f for f in files if not f.endswith(".part")]
+        return sorted(set(files), key=lambda f: os.path.getmtime(f), reverse=True)
+
+    def load_view(self):
+        path = self.photos[self.idx]
+        try:
+            img = self.pg.image.load(path).convert()
+            r = self.fit(img.get_size(), self.screen.get_rect())
+            img = self.pg.transform.smoothscale(img, r.size)
+        except (self.pg.error, OSError, ValueError):
+            img = None
+        self.view = (path, img)
+
+    def open_gallery(self):
+        self.photos = self.list_photos()
+        self.idx, self.view, self.mode = 0, None, "gallery"
+        self.tell("pause")
+        self.dirty = True
+
+    def close_gallery(self):
+        self.mode = "camera"
+        self.status = "STARTING CAMERA" if not self.error else self.status
+        self.frame = None
+        self.tell("resume")
+        self.update_thumb()
+        self.dirty = True
+
+    def step(self, d):
+        if 0 <= self.idx + d < len(self.photos):
+            self.idx += d
+            self.del_armed = 0
+            self.dirty = True
+
+    def delete(self):
+        if time.monotonic() - self.del_armed > 3:
+            self.del_armed = time.monotonic()
+            self.dirty = True
+            return
+        self.del_armed = 0
+        try:
+            os.remove(self.photos[self.idx])
+        except OSError as e:
+            self.say("NOT DELETED: %s" % e.strerror)
+            return
+        del self.photos[self.idx]
+        self.idx = min(self.idx, max(0, len(self.photos) - 1))
+        self.view = None
+        self.say("DELETED")
+
+    def update_thumb(self):
+        p = self.list_photos()
+        self.thumb = None
+        if p:
+            try:
+                img = self.pg.image.load(p[0]).convert()
+                self.thumb = self.pg.transform.smoothscale(img, self.fit(img.get_size(),
+                                                           self.pg.Rect(0, 0, 160, 160)).size)
+            except (self.pg.error, OSError, ValueError):
+                pass
+
+    # -- actions
+
+    def shoot(self):
+        if self.saving or not self.frame or self.error:
+            return
+        meta = {"rot": self.rot, "time": datetime.datetime.now().strftime("%Y:%m:%d %H:%M:%S")}
+        fix = self.gps.current()
+        if fix:
+            meta.update(fix)
+        self.saving = True
+        self.flash_t = time.monotonic()
+        if getattr(self, "last_preview", None) is not None:
+            self.thumb = self.last_preview.copy()
+        self.tell("snap " + json.dumps(meta))
+        self.dirty = True
+
+    def rotate(self):
+        self.cfg["rot"][self.orient] = (self.rot + 90) % 360
+        try:
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            json.dump(self.cfg, open(CONFIG, "w"))
+        except OSError:
+            pass
+        self.dirty = True
+
+    def retry(self):
+        self.error = None
+        self.status = "STARTING CAMERA"
+        try:
+            self.tell("quit")
+            self.proc.wait(timeout=3)
+        except (subprocess.SubprocessError, AttributeError):
+            pass
+        self.start_worker()
+        self.dirty = True
+
+    def quit(self):
+        self.running = False
+
+    # -- input
+
+    def down(self, pos):
+        h = next((x for x in reversed(self.hits) if x[0].collidepoint(pos)), None)
+        self.press = {"pos": pos, "hit": h, "key": h[2] if h else None, "moved": False}
+        self.dirty = True
+
+    def move(self, pos):
+        if self.press and abs(pos[0] - self.press["pos"][0]) + abs(pos[1] - self.press["pos"][1]) > 16 * self.s:
+            self.press["moved"] = True
+
+    def up(self, pos):
+        p, self.press = self.press, None
+        self.dirty = True
+        if not p:
+            return
+        dx = pos[0] - p["pos"][0]
+        if self.mode == "gallery" and abs(dx) > 70 * self.s and abs(dx) > abs(pos[1] - p["pos"][1]):
+            self.step(-1 if dx > 0 else 1)          # swipe left = next (older)
+            return
+        if p["hit"] and not p["moved"] and p["hit"][0].collidepoint(pos):
+            p["hit"][1]()
+
+    def handle(self, ev):
+        pg = self.pg
+        if ev.type == pg.QUIT:
+            self.running = False
+        elif ev.type in (pg.VIDEORESIZE, getattr(pg, "WINDOWSIZECHANGED", -1)):
+            self.screen = pg.display.get_surface()
+            self.layout()
+        elif ev.type == getattr(pg, "WINDOWFOCUSLOST", -1):
+            self.press = None
+            if self.mode == "camera":
+                self.tell("pause")          # the software ISP is heavy: stop when not shown
+        elif ev.type == getattr(pg, "WINDOWFOCUSGAINED", -1):
+            if self.mode == "camera":
+                self.tell("resume")
+            self.dirty = True
+        elif ev.type == pg.FINGERDOWN:
+            self.down((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.FINGERMOTION:
+            self.move((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.FINGERUP:
+            self.up((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.MOUSEBUTTONDOWN and ev.button == 1 and not getattr(ev, "touch", False):
+            self.down(ev.pos)
+        elif ev.type == pg.MOUSEMOTION and ev.buttons[0] and not getattr(ev, "touch", False):
+            self.move(ev.pos)
+        elif ev.type == pg.MOUSEBUTTONUP and ev.button == 1 and not getattr(ev, "touch", False):
+            self.up(ev.pos)
+        elif ev.type == pg.KEYDOWN:
+            if ev.key in (pg.K_SPACE, pg.K_RETURN, pg.K_AUDIOPLAY) and self.mode == "camera":
+                self.shoot()
+            elif ev.key == pg.K_ESCAPE:
+                if self.mode == "gallery":
+                    self.close_gallery()
+                else:
+                    self.running = False
+
+    def run(self):
+        pg = self.pg
+        self.running = True
+        self.draw()
+        # full screen in sway, like the home screen and Navigator
+        for _ in range(30):
+            if re.search(r'"pid": %d\b' % os.getpid(), swaymsg("-t", "get_tree")):
+                swaymsg("[pid=%d] fullscreen enable" % os.getpid())
+                break
+            time.sleep(0.1)
+        self.update_thumb()
+        try:
+            while self.running:
+                ev = pg.event.wait(40)
+                for e in ([ev] if ev.type != pg.NOEVENT else []) + pg.event.get():
+                    self.handle(e)
+                if self.frame_new and self.mode == "camera":
+                    self.frame_new = False
+                    self.dirty = True
+                if self.toast and time.monotonic() - self.toast_t > 2.5:
+                    self.toast = None
+                    self.dirty = True
+                if self.flash_t and time.monotonic() - self.flash_t < 0.3:
+                    self.dirty = True
+                if self.dirty:
+                    self.draw()
+        finally:
+            self.tell("quit")
+            try:
+                self.proc.wait(timeout=3)
+            except (subprocess.SubprocessError, AttributeError):
+                if self.proc:
+                    self.proc.kill()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="N564 camera")
+    ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--test", action="store_true", help="synthetic picture instead of the camera")
+    ap.add_argument("--screenshot", metavar="PNG")
+    ap.add_argument("--size", default="600x1024")
+    ap.add_argument("--gallery", action="store_true", help="with --screenshot: draw the gallery")
+    a = ap.parse_args()
+    if a.worker:
+        return worker(a.test)
+    try:
+        import pygame
+        del pygame
+    except ImportError:
+        sys.exit("n564-camera: needs python3-pygame (sudo apt install python3-pygame)")
+    app = Camera(a)
+    if a.screenshot:
+        import numpy as np
+        src = TestSource(np)
+        small = src.frame(STEP)
+        small = apply_luts(np, small, levels_luts(np, small))
+        app.frame = (small.shape[1], small.shape[0], small.tobytes())
+        app.status = None
+        if a.gallery:
+            app.open_gallery()
+        app.draw()
+        app.pg.image.save(app.screen, a.screenshot)
+        return
+    app.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

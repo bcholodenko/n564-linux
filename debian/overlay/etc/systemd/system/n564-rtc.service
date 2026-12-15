@@ -1,0 +1,16 @@
+[Unit]
+Description=Set the clock from the PMIC RTC and the saved offset; save it at shutdown
+DefaultDependencies=no
+After=local-fs.target
+Before=time-set.target sysinit.target systemd-timesyncd.service shutdown.target
+Wants=time-set.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/n564-rtc restore
+ExecStop=/usr/local/sbin/n564-rtc save
+
+[Install]
+WantedBy=sysinit.target

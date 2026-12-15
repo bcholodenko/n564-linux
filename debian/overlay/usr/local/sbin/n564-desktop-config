@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Bring an existing N564 sway/waybar setup up to date. Safe to run again.
+
+  n564-desktop-config [HOME]      (default: the home of $SUDO_USER, or ~)
+
+- sway: start n564-launcher instead of a terminal; volume-down opens it;
+  swayidle through n564-idle (screen-off time from Settings)
+- waybar: the Apps button opens n564-launcher; a volume readout (tap = launcher)
+"""
+import json
+import os
+import pwd
+import re
+import sys
+
+
+def home():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    u = os.environ.get("SUDO_USER")
+    return pwd.getpwnam(u).pw_dir if u else os.path.expanduser("~")
+
+
+def owner_of(path):
+    st = os.stat(os.path.dirname(path))
+    return st.st_uid, st.st_gid
+
+
+def write(path, text):
+    uid, gid = owner_of(path)
+    tmp = path + ".n564tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chown(tmp, uid, gid)
+    os.replace(tmp, path)
+
+
+def sway(path):
+    if not os.path.exists(path):
+        return
+    s = open(path).read()
+    o = s
+    if not re.search(r"^exec n564-launcher\b", s, re.M):
+        if re.search(r"^exec foot\s*$", s, re.M):
+            s = re.sub(r"^exec foot\s*$", "# touch home screen (Apps tab)\nexec n564-launcher", s, count=1, flags=re.M)
+        else:
+            s = s.rstrip("\n") + "\n# touch home screen (Apps tab)\nexec n564-launcher\n"
+    # volume keys change the volume now (the keyboard is in the top bar and Settings)
+    s = re.sub(r"^bindsym (--locked )?XF86AudioRaiseVolume exec (?!n564-volume).*$",
+               "bindsym --locked XF86AudioRaiseVolume exec n564-volume up", s, flags=re.M)
+    s = re.sub(r"^bindsym (--locked )?XF86AudioLowerVolume exec (?!n564-volume).*$",
+               "bindsym --locked XF86AudioLowerVolume exec n564-volume down", s, flags=re.M)
+    if "XF86AudioMute" not in s:
+        s = s.replace("bindsym --locked XF86AudioLowerVolume exec n564-volume down\n",
+                      "bindsym --locked XF86AudioLowerVolume exec n564-volume down\n"
+                      "bindsym --locked XF86AudioMute exec n564-volume mute\n", 1)
+    s = s.replace("# volume-up toggles the on-screen keyboard, volume-down opens the home screen",
+                  "# volume keys change the volume (also with the screen off); the bar shows it")
+    s = s.replace("# volume-up toggles the on-screen keyboard, volume-down opens the app launcher",
+                  "# volume keys change the volume (also with the screen off); the bar shows it")
+    if "exec n564-osd" not in s:
+        s = s.rstrip("\n") + "\nexec n564-osd\n"
+    if "exec n564-powerkey" not in s:
+        s = s.rstrip("\n") + "\n# power key: short press screen off/on, hold for the power menu; sleep\nexec n564-powerkey\n"
+    # no grey flash: the wallpaper matches the boot logo and the home screen
+    s = re.sub(r"^output \* bg .*$", "output * bg /usr/local/share/n564/wallpaper.png fill #090b0e", s, flags=re.M)
+    # the top bar waits for the home screen (n564-launcher starts it)
+    s = re.sub(r"^bar \{\n\s*swaybar_command waybar\n\}\n",
+               "# the top bar is started by n564-launcher once the home screen is up (no flash);\n"
+               "# this starts it anyway if the launcher could not\n"
+               "exec sh -c 'sleep 20; pgrep -x waybar >/dev/null || exec waybar'\n", s, flags=re.M)
+    if "workspace home" not in s:
+        s = s.rstrip("\n") + ("\n# start on the home screen's own workspace, full screen from its first frame\n"
+                              "for_window [title=\"^Apps$\"] fullscreen enable\nworkspace home\n")
+    # screen-off time is chosen in Settings (n564-idle reads it)
+    s = re.sub(r"^exec swayidle -w timeout \d+ 'n564-backlight off' resume 'n564-backlight on'\s*$",
+               "exec n564-idle", s, flags=re.M)
+    s = s.replace("volume-down opens the app launcher", "volume-down opens the home screen")
+    if s != o:
+        write(path, s)
+        print("sway config updated")
+
+
+def waybar(path):
+    if not os.path.exists(path):
+        return
+    raw = open(path).read()
+    try:
+        cfg = json.loads(raw)
+    except ValueError:
+        # hand-edited config with comments: only switch the Apps button
+        s = raw.replace('"pkill wofi || wofi --show drun"', '"n564-launcher"')
+        if s != raw:
+            write(path, s)
+            print("waybar Apps button updated (config has comments: volume not added)")
+        return
+    bars = cfg if isinstance(cfg, list) else [cfg]
+    changed = False
+    for bar in bars:
+        apps = bar.get("custom/apps")
+        if isinstance(apps, dict) and "wofi" in apps.get("on-click", ""):
+            apps["on-click"] = "n564-launcher"
+            changed = True
+        mods = bar.get("modules-right")
+        if isinstance(mods, list) and "pulseaudio" not in mods and "wireplumber" not in mods:
+            mods.insert(mods.index("network") if "network" in mods else 0, "pulseaudio")
+            bar["pulseaudio"] = {"format": "♪ {volume}%", "format-muted": "♪ muted",
+                                 "on-click": "n564-launcher", "tooltip": False}
+            changed = True
+    if changed:
+        write(path, json.dumps(cfg if isinstance(cfg, list) else bars[0], indent="\t", ensure_ascii=False) + "\n")
+        print("waybar config updated")
+
+
+def waybar_css(path):
+    if os.path.exists(path):
+        s = open(path).read()
+        if "#pulseaudio" not in s:
+            write(path, s.rstrip("\n") + "\n#pulseaudio { padding: 0 12px; }\n")
+
+
+if __name__ == "__main__":
+    h = home()
+    sway(os.path.join(h, ".config/sway/config"))
+    waybar(os.path.join(h, ".config/waybar/config"))
+    waybar_css(os.path.join(h, ".config/waybar/style.css"))

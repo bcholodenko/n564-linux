@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-idle: swayidle with the screen-off time chosen in Settings.
+
+Reads "screen_off" (seconds, 0 = never) from ~/.config/n564-settings.json,
+default 120; low power mode (/var/lib/n564/lowpower) makes it at most 30 s.
+Started from the sway config (exec n564-idle); the launcher restarts it when
+the setting changes.
+"""
+import json
+import os
+
+CONFIG = os.path.expanduser("~/.config/n564-settings.json")
+try:
+    t = int(json.load(open(CONFIG)).get("screen_off", 120))
+except (OSError, ValueError, TypeError):
+    t = 120
+if os.path.exists("/var/lib/n564/lowpower"):
+    t = min(t, 30) if t > 0 else 30
+args = ["swayidle", "-w"]
+if t > 0:
+    args += ["timeout", str(t), "n564-screen off", "resume", "n564-screen on"]
+os.execvp("swayidle", args)

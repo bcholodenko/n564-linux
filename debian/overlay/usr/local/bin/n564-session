@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# n564-session: start sway on tty1 (from ~/.bash_profile) with the renderer
+# chosen by n564-renderer (~/.config/n564-renderer: cpu or gpu).
+#
+# gpu: wlroots' GLES renderer on the Adreno 304. With n564-mdp3-drm loaded
+# under a name Mesa's kmsro knows (/etc/modprobe.d/n564-display.conf), Mesa
+# renders straight into the display driver's scanout buffers: no copy.
+# If sway does not survive 20 s that way, it starts again with CPU drawing
+# (pixman) and keeps the failed log in /tmp/sway-gpu-failed.log.
+export WLR_NO_HARDWARE_CURSORS=1
+CHOICE=$(cat "$HOME/.config/n564-renderer" 2>/dev/null || echo cpu)
+
+if [ "$CHOICE" = gpu ]; then
+	start=$(date +%s)
+	WLR_RENDERER=gles2 sway > /tmp/sway.log 2>&1
+	rc=$?
+	if [ $(( $(date +%s) - start )) -ge 20 ]; then
+		exit "$rc"          # it ran; this is a normal exit or restart
+	fi
+	cp /tmp/sway.log /tmp/sway-gpu-failed.log
+	logger -t n564-session "GPU drawing failed within 20 s; using CPU drawing (see /tmp/sway-gpu-failed.log)"
+fi
+WLR_RENDERER=pixman exec sway > /tmp/sway.log 2>&1
