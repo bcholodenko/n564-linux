@@ -167,7 +167,7 @@ backed-up `boot.img` and formatting `userdata`.
 ## Apps
 
 - **Navigator** (offline topo map, GPS tracks, waypoints, trackback) lives in
-  its own repository: [n564-nav](../n564-nav).
+  its own repository: [n564-nav](https://github.com/bcholodenko/n564-nav).
 - `n564-launcher`: touch home screen with app tiles, open windows, sliders,
   weather (landscape) and a Settings page (radios, display, sound, low power
   mode, sleep, time zone, storage, about)
