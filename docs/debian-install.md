@@ -136,6 +136,44 @@ user's PATH. By hand: mount `/dev/mmcblk0p29`, copy a 600x1024 24-bit BMP to
 tool's `set`/`default`/`restore` commands still write the Qualcomm `splash`
 partition, which this bootloader ignores.
 
+## Boot animation
+
+After the bootloader's logo, `n564-bootanim` (C, static, `tools/bootanim/`)
+animates the same picture until the home screen is up: the logo's contour
+lines glow, and a band of light climbs through them from low ground to high,
+every 3 s. It starts as soon as the display driver has loaded
+(`n564-bootanim.service`, before sysinit), draws on `/dev/fb0` at 20 frames a
+second, puts tty1 in graphics mode so no console text shows over it, and
+stops 2 s after the home screen's pid file appears (by then sway owns the
+display, so there is no black gap). With no desktop it gives the console back
+after 120 s.
+
+Boot image **v26** is v25 with a quieter kernel command line (`quiet
+loglevel=3 logo.nologo vt.global_cursor_default=0`): no Tux, no kernel text
+and no blinking cursor between the logo and the animation. The kernel and
+its modules are the same as v25; the full log is still in `dmesg` and
+`journalctl -b`. Boot **v27** goes further for the last flashes of text: `loglevel=1`
+(only emergencies reach the screen), `systemd.show_status=false` (no
+"A start job is running…" or failed-unit lines) and `udev.log_level=3`.
+Errors are still logged; see them with `dmesg -l err,crit,alert,emerg` and
+`journalctl -b -p 3`. If a boot ever fails before the desktop, the animation
+gives the console back after 120 s and the USB serial console still works. Boot **v28** (same kernel and
+command line as v27) fixes the one line that still showed: the empty
+initramfs in the boot image had a malformed trailer, so the kernel printed
+"Initramfs unpacking failed" at emergency level.
+
+The on-screen keyboard starts hidden (`wvkbd-mobintl --hidden`), so it no
+longer shows for a moment before the home screen; the Keyboard button and
+the apps that need it bring it up. With v25 the animation still runs, after a few seconds of
+kernel text.
+
+The three layers it animates (`/usr/local/share/n564/bootanim/`: the dimmed
+logo, the contour lines with their glow, and the terrain height under every
+pixel) are made by `tools/bootanim/make-bootanim.py` from the logo's own seed.
+`make -C tools/bootanim` cross-builds the program; `n564-bootanim --frames N`
+writes frames as PPM files instead of drawing (for checking on a PC). To turn
+it off: `sudo systemctl disable n564-bootanim`.
+
 ## Clock from GPS
 
 The tablet keeps no time while off (the PMIC RTC restarts at 1970); systemd
@@ -162,7 +200,7 @@ RTC and hwclock; `n564-rtc status` shows the saved offset.
 
 ## Settings and low power mode
 
-The home screen's SETTINGS button opens a full page: Wi-Fi and Bluetooth on/off,
+The home screen's SETTINGS button opens a full page: Wi-Fi and Bluetooth (each its own page), screen lock, battery warning and shutdown levels,
 airplane mode, choose a Wi-Fi network, brightness and automatic brightness,
 screen-off time (30 s to never), auto-rotate, on-screen keyboard, volume,
 mute, test sound, low power mode, battery, restart / power off, time zone,
@@ -207,19 +245,32 @@ y = raw x), portrait-flipped `0 1 0 -1 0 1`, landscape-flipped
 takes `-1` for an option and rejects the command (before 2026-12-11 this left
 touch unrotated in portrait).
 
-## Wi-Fi picker
+## Wi-Fi (Settings › Wi-Fi)
 
-`n564-wifi` is a touch Wi-Fi screen for the desktop: tap the network name in
-the top bar (or Apps → Wi-Fi). It scans, shows signal and band, connects
-(on-screen keyboard with SHIFT and symbols for the password), forgets saved
-networks and joins hidden ones; enterprise (EAP) networks are not supported.
+Wi-Fi is a page of the home screen's Settings, not a separate app: open it
+with the WI-FI button on the home screen, Settings › Wi-Fi, or by tapping the
+network name in the top bar (that runs `n564-wifi`, which asks the home screen
+to show the page).
+
+- The switch at the top turns Wi-Fi on or off.
+- CONNECTED shows the current network with its signal, band and IP address.
+- NETWORKS lists what is in range, strongest first, with signal bars, a lock
+  for secured networks, band, and SAVED for networks it already knows. It
+  rescans when the page opens, refreshes every 5 s and scans again every 30 s
+  (or SCAN AGAIN).
+- Tap a saved or open network to connect; tap a secured one to type its
+  password on the page's own keyboard (SHIFT, numbers and symbols, SHOW to
+  check it). Hold a saved network, or tap the connected one, to FORGET it.
+- SAVED, NOT IN RANGE lists the other saved networks (tap to forget).
+- JOIN A HIDDEN NETWORK asks for the name, then the password (or NO PASSWORD).
+- Enterprise (EAP) networks are not supported.
+
 It drives wpa_supplicant through `wpa_cli`, so saved networks live in
 `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` and reconnect after a reboot.
-
-Existing installs, once: copy `n564-wifi` to `/usr/local/bin/` (mode 755), run
-`sudo n564-wifi --setup` (adds the control socket for group netdev and restarts
-wpa_supplicant: Wi-Fi drops for a few seconds), and rerun `sudo n564-setup` or
-add `"on-click": "n564-wifi"` to the network module in `~/.config/waybar/config`.
+`n564-wifi --status` prints the connected network. If the page says the
+desktop cannot control Wi-Fi, run once `sudo n564-wifi --setup` (adds the
+control socket for group netdev and restarts wpa_supplicant: Wi-Fi drops for
+a few seconds); `n564-setup` and the update script do this.
 
 ## Bluetooth
 
@@ -241,6 +292,36 @@ bluetoothctl show
 ```
 
 Not in this kernel yet: RFCOMM (serial profiles) and BNEP (tethering).
+
+### Settings › Bluetooth
+
+The home screen's Settings › Bluetooth page (or `n564-bluetooth`, which asks
+the home screen to show it):
+
+- The switch turns Bluetooth on or off (rfkill, then `bluetoothctl power`).
+- MY DEVICES: paired devices with their kind and battery level when the
+  device reports one. Tap to connect; tap a connected one (or hold any) to
+  DISCONNECT or FORGET it.
+- AVAILABLE: devices found by a 25 s scan that starts when the page opens
+  (SCAN AGAIN for another), strongest first; nameless devices (beacons) are
+  left out. Tap one to pair: the page shows the code to compare (phones,
+  computers: YES, IT MATCHES) or to type on a keyboard, then trusts and
+  connects it, so it reconnects by itself next time.
+- Headphones and speakers become the sound output when they connect
+  (PipeWire with `libspa-0.2-bluetooth`).
+- Keyboards and mice: classic ones use `hidp`, Bluetooth LE ones `uhid`
+  (built as a module for the sleep kernel, `CONFIG_UHID=m`, installed by the
+  update script into `extra/`); both load at boot
+  (`/etc/modules-load.d/n564-bluetooth.conf`).
+- Serial devices (OBD2 adapters, Bluetooth GPS receivers) use `rfcomm`
+  (`CONFIG_BT_RFCOMM=m`, installed and loaded the same way). OBD2 adapters
+  are recognised by name: pairing answers a PIN request with 1234 and leaves
+  connecting to the app (Car Dash, [n564-obd](../n564-obd)).
+
+It uses `bluetoothctl` as the desktop user, which bluez allows for group
+`bluetooth` (the update script and `n564-setup` add the user; it counts from
+the next login). `n564-bluetooth --status` prints the controller and the
+paired devices.
 
 ## Audio
 
@@ -294,11 +375,10 @@ sudo mkfs.exfat -L N564SD /dev/mmcblk1p1     # erases the card
 On a Mac, Disk Utility → Erase → ExFAT, Master Boot Record gives the same
 result.
 
-Desktop: `n564-setup` and the update script install PCManFM (GTK3, works well
-by touch; avoid Nautilus, GTK4 hangs the GPU) and udiskie, started from the
-sway config. A card mounts by itself at `/media/debian/LABEL` when inserted,
-owned by the desktop user. Eject in PCManFM or `udiskie-umount -a` before
-removing it. Without udiskie:
+Desktop: udiskie, started from the sway config, mounts a card by itself at
+`/media/debian/LABEL` when inserted, owned by the desktop user. It shows up
+in Files under Places with its free space; tap the eject arrow beside it (or
+`udiskie-umount -a`) before removing it. Without udiskie:
 `sudo mount -o uid=1000,gid=1000 /dev/mmcblk1p1 /media/sd`.
 
 Debug: `echo 'file drivers/mmc/* +p' | sudo tee /sys/kernel/debug/dynamic_debug/control`,
@@ -333,15 +413,54 @@ If the jack control stays "on" with nothing plugged in, PipeWire plays to the
 `n564-audio-test` needs the card to itself: PipeWire releases it after a few
 seconds of silence, or `systemctl --user stop pipewire pipewire.socket wireplumber`.
 
+## Files (n564-files)
+
+The file manager, built for the touchscreen in the same style as the home
+screen and Navigator (it takes PCManFM's place among the pinned apps; PCManFM
+and other installed apps are left alone).
+
+- **Places**: Home, Documents, Downloads, Pictures, Music, Maps, Navigator
+  (those that exist), SD cards and USB drives with their free space and an
+  eject button, Trash, System (`/`). A side panel in landscape; the panel
+  button at the top in portrait.
+- **Browsing**: big rows or a grid with picture thumbnails (⋮ › VIEW), sort
+  by name, date, size or type, hidden files on or off. The path bar jumps back
+  to any folder above; ‹ or a swipe to the right goes back.
+- **Selecting**: hold a file or folder (or ⋮ › SELECT), then tap more. COPY or
+  MOVE, open the folder to put them in and tap PASTE HERE; RENAME (with the
+  on-screen keyboard), INFO (size, date, permissions, pixels), DELETE.
+  Copies show progress and can be cancelled; moving to the SD card copies,
+  then removes the original.
+- **Deleting**: files on the tablet's own storage go to the Trash
+  (`~/.local/share/Trash`, the freedesktop layout, so other apps see the same
+  Trash); open it from Places to RESTORE or delete for good, or ⋮ › EMPTY
+  TRASH. Files on an SD card are deleted for good, after asking.
+- **Opening**: pictures in a built-in viewer (swipe for the next one,
+  double-tap or ZOOM to enlarge, swipe down to close), text and config files
+  in a text viewer (EDIT opens nano in Terminal), sound files play in a bar at
+  the bottom (pw-play: MP3, OGG, FLAC, WAV), PDFs and web pages in the browser.
+  Video opens in mpv or VLC if one is installed (`sudo apt install mpv`).
+- ⋮ › OPEN TERMINAL HERE starts Terminal in the folder shown.
+
+`n564-files FOLDER` opens a folder, `n564-files FILE` opens the file's folder
+and the file. Settings are kept in `~/.config/n564-files.json`, thumbnails in
+`~/.cache/n564-files`. `n564-files --screenshot out.png --state grid` draws one
+frame without a display (for testing on a PC).
+
 ## Home screen (n564-launcher)
 
 `n564-launcher` starts with sway, full screen on its own workspace ("home");
 apps open on workspace 1, and closing the last one comes back. It shows clock and battery, volume
 and brightness sliders (AUTO hands brightness back to the light sensor;
-dragging takes over), Wi-Fi / rotation lock / keyboard / power buttons, the
+dragging takes over), Wi-Fi / rotation lock / settings / power buttons, the
 open windows (tap to switch, x to close) and big tiles for every installed app
 (from the `.desktop` files). Long-press a tile to pin it to the top or hide it;
-settings are in `~/.config/n564-launcher.json`. The Apps button in the top bar,
+settings are in `~/.config/n564-launcher.json`. The volume and brightness sliders (here and in Settings) are locked until
+tapped, so scrolling or a brushing finger cannot change them: tap one (its
+outline turns green), then slide; it locks again 5 s after the last touch or
+when anything else is touched. Settings pages have a wide scroll bar on the
+right: drag its handle, or touch the bar to jump there. The GPS test tools (xgps,
+xgpsspeed) start hidden; SHOW N HIDDEN APPS at the end of the list brings them back. The Apps button in the top bar,
 the volume readout and the volume-down key bring it back; running it again
 only focuses the open one.
 
@@ -405,6 +524,74 @@ colours. The on-screen keyboard, which volume-up used to toggle, is the
 Keyboard button in the top bar and in Settings.
 
 
+## Low battery warning and safe shutdown (n564-battery)
+
+`n564-battery.service` (root) watches the BQ27541 gauge every 30 s (every 10 s
+near the end). While discharging it puts a bar across the top of the screen,
+over full-screen apps too (swaynag on the overlay layer), turns the screen on
+and plays a sound:
+
+- at the warning level (Settings › Power › Low battery warning at: 15, **20**,
+  25 or 30 %), and again at 10 %;
+- at the shutdown level (Turn off safely at: 3, **5**, 8 or 10 %), or below
+  3.40 V twice in a row whatever the gauge says, it gives 30 s to plug in the
+  charger, then saves the clock offset, syncs and powers off. A gauge reading
+  at the shutdown level with the voltage still above 3.70 V is taken as a
+  glitch.
+
+Plugging in clears the warnings. Navigator's tracks survive the shutdown (they
+are written with fsync as they record), and an expedition carries on when
+Navigator starts again. `n564-battery status` shows what it sees;
+`sudo n564-battery test-warn` shows the bar once. While the tablet sleeps
+nothing runs, so the check happens on waking.
+
+## Screen lock
+
+Optional, off by default: Settings › Screen lock › Lock with a PIN (4 to 8
+digits, entered twice). With a PIN set, turning the screen off (power key,
+screen-off timer, SCREEN OFF in the power menu) locks it, and so does starting
+the desktop. The home screen then shows the time, date, battery and a keypad;
+the PIN unlocks it and goes back to the app that was open. While locked, sway
+is in a mode without shortcuts (only the volume keys), and the home screen
+keeps itself in front. Five wrong PINs wait 30 s, then 60 s, and so on (at
+most 10 min). Holding the power key still gives the power menu.
+
+The PIN is stored as a salted PBKDF2 hash in `~/.config/n564-lock.json`
+(mode 600); CHANGE PIN and turning the switch off ask for the current one.
+This keeps out a casual finder and pocket touches; it is not disk encryption:
+anyone who can take the storage out or boot something else can read it.
+
+Navigator's own screen-off (its Setup) does not lock, so a map left in front
+keeps working with the screen dark; the power key does lock.
+
+## Software updates
+
+Settings › About › Software updates checks Debian for updates (on opening the
+page if the last check is over 6 h old, or CHECK NOW) and lists them, security
+fixes marked. INSTALL runs them in the background as `n564-updates.service`
+(through `n564-settings-helper updates install`), with progress on the page;
+the home screen can be closed or the screen locked meanwhile, and the tablet
+does not sleep while apt runs. It asks for 40 % battery or the charger.
+
+What keeps it from breaking things:
+
+- only `apt-get upgrade` from the sources already configured (Debian 13 and
+  its security and updates suites): it never removes a package, never
+  installs a new one, and never moves to a new Debian release;
+- config files that were changed keep the local version
+  (`--force-confold`), so N564 settings in /etc stay;
+- kernel and boot packages (linux-image, flash-kernel, u-boot, grub) are held
+  if installed: the N564 boots its own kernel image and modules;
+- nothing N564 is managed by apt (/usr/local, the boot image, modules in
+  `extra/`, the UCM profile, firmware copied from the stock partitions), so
+  updates do not touch it; those come from the n564-linux update script;
+- an interrupted install is finished with `dpkg --configure -a` the next
+  time; the log is `/var/log/n564-updates.log`.
+
+When system libraries, sway, Mesa, PipeWire or Python were updated the page
+suggests a restart. If an update of Mesa ever drops the driver the GPU
+drawing uses, `n564-session` falls back to CPU drawing by itself.
+
 ## Display driver (n564-mdp3-drm)
 
 Linux has no driver for the MSM8909's MDP3 display engine, DSI link or panel,
@@ -431,3 +618,46 @@ Linux-allocated CMA buffer (0xfee00000) in both 24- and 32-bit formats, so
 the apps SMMU does not get in the way for CMA memory.
 
 Next: GPU rendering (Adreno 304 / freedreno) into these scanout buffers.
+
+## Faster drawing: pygame with NEON (n564-pygame-neon)
+
+The home screen, Files, Navigator and Car Dash draw with pygame. Debian's
+armhf `python3-pygame` is built without NEON (it warns "Your system is neon
+capable but pygame was not built with support for it"), so every
+transparent panel, icon and dial is blended one pixel at a time.
+
+The update script installs pygame 2.6.1's `surface` module (the blitters)
+rebuilt with NEON, with a fix for an alignment bug in pygame's NEON code
+(`tools/pygame-neon`). Before switching, it runs the same blits through the
+stock and the NEON module on the tablet. It only switches if every pixel is
+identical, and it prints both timings.
+
+    n564-pygame-neon status          # which module is in use
+    n564-pygame-neon test            # compare and time both, change nothing
+    sudo n564-pygame-neon restore    # stock module back
+
+An apt upgrade of `python3-pygame` brings Debian's module back. Run
+`sudo n564-pygame-neon install` again afterwards; it only accepts pygame
+2.6.1. Apps pick the change up when they next start, and the NEON warning
+no longer appears.
+
+## Car Dash with the engine off (parked mode)
+
+Car Dash (n564-obd 0.10.0 or later) turns the screen off once the engine has
+stopped. It uses `n564-backlight off`, not `n564-screen off`, so the tablet
+doesn't lock or suspend. It stays awake for the OBD adapter, the other
+tablet, and a touch to wake it. While dark, it runs:
+
+    sudo n564-settings-helper parked on     # CPU max 400 MHz, GPS engine paused
+    sudo n564-settings-helper parked off    # back (low power mode keeps 800 MHz)
+
+The GPS stays on while the Navigator is open. n564-gnss pauses the modem's
+GNSS engine on SIGUSR1 and resumes it on SIGUSR2; the pty stays open, so
+gpsd isn't disturbed. `/run/n564-gnss.paused` exists while it is paused.
+
+Any of these wakes it:
+- a touch on Car Dash;
+- a touch on the home screen (the launcher turns the screen on and ignores
+  that tap);
+- the power key (n564-powerkey treats a dark backlight as screen off);
+- the engine starting.

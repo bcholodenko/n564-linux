@@ -39,21 +39,22 @@ pitfalls: [`docs/debian-install.md`](docs/debian-install.md).
 | Buttons (power, vol±) | ✅ power: short press screen off/on, hold for the power menu (`n564-powerkey`); volume keys change the volume with an on-screen bar |
 | Suspend (s2idle) | 🟡 boot v25 (kernel #16, `CONFIG_SUSPEND`, display power domain kept on): sleeps when the screen is off, power key wakes it; opt-in in Settings, test with `sudo n564-sleep test` |
 | eMMC | ✅ |
-| microSD | ✅ UHS-I SDR104 (boot v23: card supply on GPIO 70); exFAT, auto-mount with udiskie, PCManFM |
-| Battery gauge | ✅ BQ27541 |
+| microSD | ✅ UHS-I SDR104 (boot v23: card supply on GPIO 70); exFAT, auto-mount with udiskie, eject from Files |
+| Battery gauge | ✅ BQ27541; warnings at 20 % and 10 %, safe shutdown at 5 % (`n564-battery`, levels in Settings) |
 | USB device mode (serial console + network) | ✅ (VBUS-forcing patches, see below) |
-| Wi-Fi | ✅ 2.4 + 5 GHz (`wcn36xx`, firmware copied from the stock partitions); touch picker `n564-wifi` |
+| Wi-Fi | ✅ 2.4 + 5 GHz (`wcn36xx`, firmware copied from the stock partitions); network list and passwords in the home screen's Settings › Wi-Fi |
 | Charging | ✅ SMB358 driver with stock limits (1.8 A, 4.08 V) |
 | GPU (Adreno 304) | ✅ OpenGL ES 3.0 / GL 3.1 via stock Mesa freedreno (reported as FD305), for apps and for sway; glmark2-es2-wayland score 108–109 at 600×1024 fullscreen on both test units; firmware `a300_pm4.fw`/`a300_pfp.fw` from the stock system partition |
 | DSI panel / display engine | 🟡 MDP3 has no mainline DRM driver: `n564-mdp3-drm` drives the scanout (DMA_P) only; the DSI link, timing and panel stay as the bootloader set them, so the panel cannot be powered off (screen off = backlight off) |
 | Ambient light sensor (RPR-0521), auto-brightness, idle blanking | ✅ |
 | GPS (GNSS engine in the modem firmware, via QMI LOC → gpsd) | ✅ GPS + GLONASS + SBAS, cold fix in ~50 s, ±3 m (needs memshare, boot v13+); sets the clock offline (`n564-gps-time`); time kept across power-off via the PMIC RTC counter and a saved offset (`n564-rtc`, the RTC itself cannot be set) |
 | Rear camera (OV8856) | ✅ `n564-camera` touch camera app (live view, gallery, GPS EXIF) and `n564-photo` on the command line, via libcamera's software ISP; new camss VFE 3.2 backend. No autofocus |
+| Boot | ✅ custom logo from the bootloader, then a boot animation (`n564-bootanim`) until the home screen; boot v26 hides the kernel text |
 | Desktop | ✅ touch-friendly sway: `n564-launcher` home screen (full screen, big app tiles, volume/brightness sliders, open windows) with a Settings page (radios, display, sound, low power mode, time zone, storage, about), weather on the landscape home screen (GPS + Open-Meteo), tabbed apps, top bar, on-screen keyboard; GPU or CPU drawing (`n564-renderer`) |
 | zram compressed swap | ✅ |
 | Accelerometer (Bosch BMA253) | ✅ desktop auto-rotation with the touchscreen following in all four orientations (`n564-autorotate`, applies the mount matrix itself; DT images v15–v18 with a mount-matrix property reset during boot) |
 | Magnetometer / compass | ❌ not fitted (the stock DT's AK09911 does not answer) |
-| Bluetooth | ✅ controller up (btqcomsmd); factory address from persist by `n564-bt-addr` |
+| Bluetooth | ✅ controller up (btqcomsmd), address from `n564-bt-addr`; pair, connect and forget devices in Settings › Bluetooth; audio to headphones through PipeWire |
 | Audio | 🟡 speaker and built-in mic (AMIC3) work (boot v22+: QDSP6 in the modem + kernel #15 audio clocks + `n564-lpass-clocks`); desktop sound through PipeWire with the N564 UCM profile; headphones untested |
 | NFC | ❌ not yet |
 
@@ -70,7 +71,8 @@ kernel/n564-mdp3-probe/  test module: MDP3 registers, scanout of a Linux buffer
 kernel/n564-lpass-clocks/ keeps the LPASS bus clocks on for audio
 tools/            mkbootimg.py (stock-aboot compatible), n564-camtest (raw camera test),
                   tsprobe.c (bring-up helper), make-art.py (icons, wallpaper),
-                  update/ (update script for installed tablets)
+                  update/ (update script for installed tablets),
+                  pygame-neon/ (pygame's blitters rebuilt with NEON, sse2neon fix)
 test-initramfs/   busybox /init used for RAM-only hardware test images
 docs/             hardware notes and Debian install notes
 ```
@@ -167,16 +169,25 @@ backed-up `boot.img` and formatting `userdata`.
 ## Apps
 
 - **Navigator** (offline topo map, GPS tracks, waypoints, trackback) lives in
-  its own repository: [n564-nav](https://github.com/bcholodenko/n564-nav).
+  its own repository: [n564-nav](../n564-nav).
+- **Car Dash** (OBD2 engine data, fault codes and a moving map, for a
+  Bluetooth or Wi-Fi ELM327 adapter) lives in its own repository:
+  [n564-obd](../n564-obd).
 - `n564-launcher`: touch home screen with app tiles, open windows, sliders,
   weather (landscape) and a Settings page (radios, display, sound, low power
-  mode, sleep, time zone, storage, about)
+  mode, sleep, time zone, storage, about) with the Wi-Fi network list,
+  Bluetooth pairing, an optional PIN screen lock, the battery levels and
+  Debian software updates
+- `n564-files` ("Files"): touch file manager: places, list or thumbnail
+  grid, copy/move/rename, Trash, SD card eject, picture and text viewers
 - `n564-camera`: camera app (live view, gallery, GPS EXIF); `n564-photo` on
   the command line
-- `n564-wifi` (Wi-Fi picker), `n564-powerkey` (power key, sleep),
+- `n564-wifi` and `n564-bluetooth` (backends of Settings › Wi-Fi and › Bluetooth), `n564-powerkey` (power key, sleep),
   `n564-volume`/`n564-osd` (volume keys and bar), `n564-autorotate`,
   `n564-renderer` (GPU or CPU drawing), `n564-gps-time` and `n564-rtc`
-  (clock from GPS, kept across power-off), `n564-sleep` (suspend test)
+  (clock from GPS, kept across power-off), `n564-sleep` (suspend test),
+  `n564-pygame-neon` (pygame drawing with NEON for all of the apps above),
+  `n564-settings-helper parked` (Car Dash with the engine off: CPU capped, GPS paused)
 
 See [`docs/debian-install.md`](docs/debian-install.md) for each.
 

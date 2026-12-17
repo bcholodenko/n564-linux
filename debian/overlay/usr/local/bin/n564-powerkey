@@ -33,6 +33,7 @@ HOLD = 0.8
 SLEEP_AFTER = 15            # s with the screen off before sleeping
 RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SCREEN_FLAG = os.path.join(RUN, "n564-screen.off")
+DARK_FLAG = os.path.join(RUN, "n564-backlight.off")   # backlight off by anyone (Car Dash parked)
 SETTINGS = os.path.expanduser("~/.config/n564-settings.json")
 HELPER = "/usr/local/sbin/n564-settings-helper"
 LAUNCHER_PID = os.path.join(RUN, "n564-launcher.pid")
@@ -155,7 +156,7 @@ def main():
                     pressed_at, held = now, False
                 elif value == 0 and pressed_at is not None:
                     if not held:
-                        if screen_off():
+                        if screen_off() or os.path.exists(DARK_FLAG):
                             screen("on")
                         else:
                             screen("off")

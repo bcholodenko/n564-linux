@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-battery: low battery warnings and a safe shutdown (runs as root).
+
+  n564-battery            watch the battery (n564-battery.service)
+  n564-battery status     what it sees and what it would do
+  n564-battery test-warn  show the warning bar once (to check it appears)
+
+While discharging it warns on screen at the warning level (20 % unless set in
+Settings), again at 10 %, and at the shutdown level (5 % unless set) it gives
+30 s to plug in the charger, then powers off cleanly (files closed, clock
+offset saved) instead of letting the battery die mid-write. A low voltage
+(under 3.40 V twice in a row) also shuts down, in case the gauge is wrong.
+
+The warnings are swaynag bars on the desktop user's sway (overlay layer, so
+they show over full-screen apps such as Navigator), and the screen is turned
+on for them. Levels come from the desktop user's ~/.config/n564-settings.json
+("battery_warn", "battery_shutdown"), written by the home screen's Settings.
+"""
+import glob
+import json
+import os
+import pwd
+import subprocess
+import sys
+import time
+
+WARN_DEFAULT, SHUTDOWN_DEFAULT = 20, 5
+V_EMPTY = 3.40            # volts, under load: empty whatever the gauge says
+V_SANE = 3.70             # a gauge reading at the shutdown level above this is a glitch
+GRACE = 30                # seconds to plug in the charger
+PS = os.environ.get("N564_PS", "/sys/class/power_supply")
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def battery():
+    for d in sorted(glob.glob(PS + "/*")):
+        if read(d + "/type") == "Battery":
+            return d
+    return None
+
+
+def sample(d):
+    cap = read(d + "/capacity")
+    v = read(d + "/voltage_now")
+    return {"capacity": int(cap) if cap.lstrip("-").isdigit() else None,
+            "status": read(d + "/status", "Unknown"),
+            "volts": int(v) / 1e6 if v.lstrip("-").isdigit() else None}
+
+
+def charging(s):
+    if s["status"] in ("Charging", "Full"):
+        return True
+    # the status can lag: any USB/AC supply online counts as plugged in
+    for d in glob.glob(PS + "/*"):
+        if read(d + "/type") in ("USB", "Mains") and read(d + "/online") == "1":
+            return True
+    return False
+
+
+def desktop_user():
+    name = os.environ.get("N564_USER")
+    try:
+        return pwd.getpwnam(name) if name else pwd.getpwuid(1000)
+    except KeyError:
+        return None
+
+
+def levels(user):
+    warn, stop = WARN_DEFAULT, SHUTDOWN_DEFAULT
+    if user:
+        try:
+            with open(os.path.join(user.pw_dir, ".config", "n564-settings.json")) as f:
+                cfg = json.load(f)
+            warn = int(cfg.get("battery_warn", warn))
+            stop = int(cfg.get("battery_shutdown", stop))
+        except (OSError, ValueError, TypeError):
+            pass
+    stop = max(2, min(15, stop))
+    warn = max(stop + 1, min(50, warn))
+    return warn, stop
+
+
+def as_user(user, cmd, wait=False):
+    """Run cmd in the user's sway session (if one is running)."""
+    if not user:
+        return None
+    run = "/run/user/%d" % user.pw_uid
+    socks = glob.glob(run + "/sway-ipc.*.sock")
+    disp = [os.path.basename(p) for p in glob.glob(run + "/wayland-*") if not p.endswith(".lock")]
+    if not socks or not disp:
+        return None
+    env = ["XDG_RUNTIME_DIR=" + run, "WAYLAND_DISPLAY=" + sorted(disp)[0], "SWAYSOCK=" + socks[0],
+           "HOME=" + user.pw_dir, "PATH=/usr/local/bin:/usr/bin:/bin"]
+    full = ["runuser", "-u", user.pw_name, "--", "env", *env, *cmd]
+    try:
+        if wait:
+            return subprocess.run(full, capture_output=True, text=True, timeout=10)
+        return subprocess.Popen(full, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def notify(user, msg, level="warning"):
+    """A bar across the top of the screen, over everything, until dismissed."""
+    print(msg, flush=True)
+    as_user(user, ["pkill", "-x", "swaynag"], wait=True)
+    as_user(user, ["n564-screen", "on"], wait=True)
+    bg, border = ("3a1010", "ff4c4c") if level == "error" else ("2a2008", "ffb020")
+    as_user(user, ["swaynag", "--layer", "overlay", "--edge", "top",
+                   "--font", "IBM Plex Sans Condensed 15",
+                   "--background", bg, "--border", border, "--text", "e8edf2",
+                   "--button-background", "1e262e", "--button-text", "e8edf2",
+                   "--button-border-size", "1", "--button-padding", "14",
+                   "--message-padding", "14", "--dismiss-button", "  OK  ", "-m", msg])
+    for snd in ("/usr/share/sounds/alsa/Front_Center.wav",):
+        if os.path.exists(snd):
+            as_user(user, ["pw-play", snd])
+
+
+def clear(user):
+    as_user(user, ["pkill", "-x", "swaynag"], wait=True)
+
+
+def poweroff(user):
+    print("battery empty: powering off", flush=True)
+    clear(user)
+    as_user(user, ["n564-screen", "off"], wait=True)
+    subprocess.run(["sync"])
+    if os.path.exists("/usr/local/sbin/n564-rtc"):
+        subprocess.run(["/usr/local/sbin/n564-rtc", "save"], capture_output=True, timeout=10)
+    subprocess.run(["systemctl", "poweroff"])
+    time.sleep(120)
+
+
+def watch():
+    user = desktop_user()
+    d = battery()
+    if not d:
+        print("no battery found", flush=True)
+        while not battery():
+            time.sleep(300)
+        d = battery()
+    warned = set()            # levels already warned about on this discharge
+    low_count = 0
+    while True:
+        s = sample(d)
+        warn, stop = levels(user)
+        cap, v = s["capacity"], s["volts"]
+        if charging(s):
+            if warned:
+                clear(user)
+            warned.clear()
+            low_count = 0
+        elif cap is not None or v is not None:
+            empty = (v is not None and v < V_EMPTY) or \
+                    (cap is not None and cap <= stop and (v is None or v < V_SANE))
+            low_count = low_count + 1 if empty else 0
+            if low_count >= 2:
+                notify(user, "Battery empty (%s). The tablet turns off in %d seconds: "
+                             "plug in the charger to keep it on." %
+                       ("%d %%" % cap if cap is not None else "%.2f V" % v, GRACE), "error")
+                end = time.time() + GRACE
+                saved = False
+                while time.time() < end:
+                    time.sleep(2)
+                    if charging(sample(d)):
+                        saved = True
+                        break
+                if saved:
+                    notify(user, "Charging: the tablet stays on.")
+                    warned.clear()
+                    low_count = 0
+                    continue
+                poweroff(user)
+            elif cap is not None:
+                for lvl in sorted({warn, 10} - {stop}, reverse=True):
+                    if lvl <= stop:
+                        continue
+                    if cap <= lvl and lvl not in warned:
+                        warned.update(l for l in (warn, 10) if l >= cap)
+                        notify(user, "Battery low: %d %%. Plug in the charger soon; the tablet "
+                                     "turns itself off at %d %%." % (cap, stop),
+                               "error" if lvl <= 10 else "warning")
+                        break
+        near = cap is not None and cap <= stop + 3
+        time.sleep(10 if near or low_count else 30)
+
+
+def main():
+    a = sys.argv[1:]
+    if a and a[0] == "status":
+        user = desktop_user()
+        d = battery()
+        if not d:
+            sys.exit("no battery found")
+        s = sample(d)
+        warn, stop = levels(user)
+        print("battery: %s (%s)" % (os.path.basename(d), s["status"]))
+        print("level:   %s %%, %s V" % (s["capacity"], "%.3f" % s["volts"] if s["volts"] else "?"))
+        print("plugged: %s" % ("yes" if charging(s) else "no"))
+        print("warns at %d %% and 10 %%, turns off at %d %% (or under %.2f V)" % (warn, stop, V_EMPTY))
+        print("desktop user: %s" % (user.pw_name if user else "?"))
+        return
+    if a and a[0] == "test-warn":
+        if os.geteuid() != 0:
+            sys.exit("run with sudo")
+        notify(desktop_user(), "Test: this is how the low battery warning looks.")
+        return
+    watch()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Browse, copy, move and delete files (tablet storage, SD card, Trash)
+Exec=n564-files %U
+Icon=n564-files
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;

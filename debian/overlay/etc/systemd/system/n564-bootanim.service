@@ -1,0 +1,14 @@
+[Unit]
+Description=Boot animation (n564-bootanim)
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=sysinit.target
+Conflicts=shutdown.target
+
+[Service]
+# draws until the home screen is up (its pid file appears), then sway shows it
+ExecStart=/usr/local/sbin/n564-bootanim --until /run/user/*/n564-launcher.pid --timeout 120
+Nice=5
+
+[Install]
+WantedBy=sysinit.target

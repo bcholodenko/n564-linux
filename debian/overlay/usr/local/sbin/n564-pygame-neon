@@ -1,0 +1,160 @@
+#!/bin/sh
+# n564-pygame-neon: faster drawing for the pygame apps (Car Dash, Navigator,
+# home screen, Files).
+#
+# Debian's armhf pygame is built without NEON, so every alpha blend runs one
+# pixel at a time. This swaps in pygame 2.6.1's surface module rebuilt with
+# NEON (tools/pygame-neon in n564-linux), after checking on this tablet that
+# it draws exactly what the stock module draws.
+#
+#   sudo n564-pygame-neon install    test, then switch to the NEON module
+#   n564-pygame-neon status          which module is in use
+#   n564-pygame-neon test            compare and time both, change nothing
+#   sudo n564-pygame-neon restore    put the stock module back
+#
+# An apt upgrade of python3-pygame replaces the file with Debian's again;
+# run install afterwards (it refuses any pygame other than 2.6.1).
+set -e
+MOD=surface.cpython-313-arm-linux-gnueabihf.so
+PG=/usr/lib/python3/dist-packages/pygame
+NEON=/usr/local/share/n564/pygame-neon/$MOD
+STATE=/var/lib/n564/pygame-neon
+STOCK=$STATE/$MOD.stock
+
+die() { echo "n564-pygame-neon: $*" >&2; exit 1; }
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+
+check() {
+	[ -f "$NEON" ] || die "missing $NEON"
+	V=$(dpkg-query -W -f '${Version}' python3-pygame 2>/dev/null) || die "python3-pygame is not installed"
+	case "$V" in 2.6.1-1*) ;; *) die "python3-pygame $V: the NEON module is built for 2.6.1 only";; esac
+	grep -qw neon /proc/cpuinfo || die "this CPU has no NEON"
+	[ -f "$PG/$MOD" ] || die "missing $PG/$MOD"
+}
+
+# stock module: the one installed now, unless it is ours
+stock_copy() {
+	if [ "$(sum "$PG/$MOD")" != "$(sum "$NEON")" ]; then
+		echo "$PG/$MOD"
+	elif [ -f "$STOCK" ]; then
+		echo "$STOCK"
+	else
+		die "the NEON module is installed and no stock copy is kept; reinstall python3-pygame"
+	fi
+}
+
+# Draws what the apps draw (alpha panels, fades, layer copies, premultiplied
+# dials, blend fills) and prints a checksum of every pixel, then times the
+# two blends the apps use most. Runs in its own process for each module.
+selftest_py='
+import os, sys, random, time, hashlib
+os.environ["SDL_VIDEODRIVER"] = "dummy"; os.environ["SDL_AUDIODRIVER"] = "dummy"
+os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
+import warnings; warnings.simplefilter("ignore")
+import pygame
+pygame.display.init(); pygame.display.set_mode((64, 64))
+rnd = random.Random(99)
+def rgba(w, h, premul=False):
+    px = bytearray()
+    for _ in range(w * h):
+        a = rnd.choice((0, 255, rnd.randrange(256)))
+        c = [rnd.randrange(256) for _ in range(3)]
+        if premul: c = [v * a // 255 for v in c]
+        px += bytes(c + [a])
+    return pygame.image.frombuffer(bytes(px), (w, h), "RGBA").convert_alpha()
+def opaque(w, h):
+    s = pygame.Surface((w, h)).convert()
+    s.blit(pygame.image.frombuffer(bytes(rnd.getrandbits(8) for _ in range(w * h * 4)), (w, h), "RGBX"), (0, 0))
+    return s
+h_ = hashlib.sha256()
+for (w, h) in [(1, 1), (2, 3), (5, 7), (16, 16), (37, 11), (120, 90)]:
+    for x in (0, 1, 3):
+        res = []
+        d = opaque(w + 8, h + 4); d.blit(rgba(w, h), (x, 2)); res.append(d)
+        d = opaque(w + 8, h + 4); s = rgba(w, h); s.set_alpha(200); d.blit(s, (x, 2)); res.append(d)
+        d = opaque(w + 8, h + 4); s = opaque(w, h); s.set_alpha(150); d.blit(s, (x, 2)); res.append(d)
+        d = opaque(w + 8, h + 4); d.blit(opaque(w, h), (x, 2)); res.append(d)
+        d = opaque(w + 8, h + 4); d.blit(rgba(w, h, True), (x, 2), special_flags=pygame.BLEND_PREMULTIPLIED); res.append(d)
+        d = rgba(w + 8, h + 4, True); d.blit(rgba(w, h, True), (x, 2), special_flags=pygame.BLEND_PREMULTIPLIED); res.append(d)
+        d = rgba(w + 8, h + 4); d.blit(rgba(w, h), (x, 2)); res.append(d)
+        d = rgba(w + 8, h + 4); d.fill((10, 20, 30, 128), special_flags=pygame.BLEND_RGBA_MULT); res.append(d)
+        d = opaque(w + 8, h + 4); d.fill((40, 50, 60), (x, 1, w, h), special_flags=pygame.BLEND_RGB_ADD); res.append(d)
+        d = rgba(w + 8, h + 4); d.blit(rgba(w, h), (x, 2), special_flags=pygame.BLEND_RGBA_MIN); res.append(d)
+        for s in res: h_.update(pygame.image.tobytes(s, "RGBA"))
+big = opaque(800, 480); pm = rgba(300, 300, True); al = rgba(300, 300)
+t = {}
+for name, fn in (("premul", lambda: big.blit(pm, (10, 10), special_flags=pygame.BLEND_PREMULTIPLIED)),
+                 ("alpha", lambda: big.blit(al, (10, 10)))):
+    fn(); t0 = time.perf_counter()
+    for _ in range(30): fn()
+    t[name] = (time.perf_counter() - t0) / 30 * 1000
+print(h_.hexdigest(), "%.2f" % t["premul"], "%.2f" % t["alpha"])
+'
+
+# run_test STOCKFILE: prints "same|different stock_premul stock_alpha neon_premul neon_alpha"
+run_test() {
+	T=$(mktemp -d)
+	trap 'rm -rf "$T"' EXIT
+	mkdir "$T/a" "$T/b"
+	cp -a "$PG" "$T/a/pygame"; cp -a "$PG" "$T/b/pygame"
+	cp "$1" "$T/a/pygame/$MOD"; cp "$NEON" "$T/b/pygame/$MOD"
+	printf '%s' "$selftest_py" > "$T/t.py"
+	A=$(cd "$T" && PYTHONPATH="$T/a" python3 -I -c "import sys; sys.path.insert(0, '$T/a'); exec(open('$T/t.py').read())" 2>/dev/null) || die "stock module test failed to run"
+	B=$(cd "$T" && PYTHONPATH="$T/b" python3 -I -c "import sys; sys.path.insert(0, '$T/b'); exec(open('$T/t.py').read())" 2>/dev/null) || { echo "different"; return; }
+	set -- $A; ha=$1; pa=$2; aa=$3
+	set -- $B; hb=$1; pb=$2; ab=$3
+	[ "$ha" = "$hb" ] && r=same || r=different
+	echo "$r $pa $aa $pb $ab"
+}
+
+report() {
+	set -- $1
+	if [ "$1" = same ]; then echo "pixels: identical to the stock module"
+	else echo "pixels: NOT identical to the stock module (or it would not load)"; return; fi
+	echo "dial blend (premultiplied, 300x300): stock $2 ms, NEON $4 ms"
+	echo "alpha blend (300x300):               stock $3 ms, NEON $5 ms"
+}
+
+case "${1:-status}" in
+status)
+	[ -f "$PG/$MOD" ] || die "pygame is not installed"
+	if [ -f "$NEON" ] && [ "$(sum "$PG/$MOD")" = "$(sum "$NEON")" ]; then
+		echo "NEON module in use"
+	else
+		echo "stock module in use (sudo n564-pygame-neon install)"
+	fi
+	;;
+test)
+	check
+	report "$(run_test "$(stock_copy)")"
+	;;
+install)
+	[ "$(id -u)" = 0 ] || die "run with sudo"
+	check
+	if [ "$(sum "$PG/$MOD")" = "$(sum "$NEON")" ]; then
+		echo "NEON module already in use"; exit 0
+	fi
+	echo "testing the NEON module against the stock one (about 20 s)..."
+	R=$(run_test "$PG/$MOD")
+	report "$R"
+	case "$R" in same*) ;; *) die "the NEON module did not draw the same pixels: nothing changed";; esac
+	install -d "$STATE"
+	cp "$PG/$MOD" "$STOCK"
+	cp "$NEON" "$PG/$MOD.n564new"
+	mv -f "$PG/$MOD.n564new" "$PG/$MOD"
+	if ! python3 -c 'import os; os.environ["SDL_VIDEODRIVER"]="dummy"; import pygame, pygame.surface' >/dev/null 2>&1; then
+		cp "$STOCK" "$PG/$MOD"
+		die "pygame did not start with the NEON module: stock module put back"
+	fi
+	echo "NEON module installed; restart Car Dash and Navigator to use it"
+	;;
+restore)
+	[ "$(id -u)" = 0 ] || die "run with sudo"
+	[ -f "$STOCK" ] || die "no stock copy kept (apt install --reinstall python3-pygame)"
+	cp "$STOCK" "$PG/$MOD.n564new"
+	mv -f "$PG/$MOD.n564new" "$PG/$MOD"
+	echo "stock module back"
+	;;
+*)
+	sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1;;
+esac

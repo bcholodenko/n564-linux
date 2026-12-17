@@ -1,18 +1,23 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Touch Wi-Fi picker for the N564 sway desktop (drives wpa_supplicant).
+"""Wi-Fi for the N564 desktop (drives wpa_supplicant through wpa_cli).
 
-  n564-wifi              open the picker (tap the Wi-Fi name in the top bar)
+The Wi-Fi screen itself is a page of the home screen's Settings
+(n564-launcher imports the Wifi class below). This command:
+
+  n564-wifi              open Settings › Wi-Fi on the home screen (the top
+                         bar's Wi-Fi name runs this)
+  n564-wifi --status     print the connected network, if any
+  n564-wifi --check      say why the desktop cannot control Wi-Fi, if it cannot
   sudo n564-wifi --setup let the desktop user manage Wi-Fi (once; n564-setup
                          does this on new installs)
 
-Scans, lists networks with signal bars, connects (on-screen keyboard for the
-password), forgets saved networks, and joins hidden networks. Saved networks
-stay in /etc/wpa_supplicant/wpa_supplicant-wlan0.conf, so wpa_supplicant
-connects to them by itself after a reboot.
+Saved networks stay in /etc/wpa_supplicant/wpa_supplicant-wlan0.conf, so
+wpa_supplicant connects to them by itself after a reboot.
 """
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -25,24 +30,87 @@ WPA_CLI = os.environ.get("N564_WPA_CLI", "wpa_cli")
 
 
 # ---------------------------------------------------------------- setup --
+CTRL = "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev"
+
+
+def desktop_user():
+    import pwd
+    name = os.environ.get("SUDO_USER")
+    try:
+        return pwd.getpwnam(name) if name and name != "root" else pwd.getpwuid(1000)
+    except KeyError:
+        return None
+
+
 def setup():
+    """Idempotent: the control socket for group netdev, the desktop user in
+    netdev, wpa_supplicant@wlan0 enabled; restarts it only if something changed."""
     if os.geteuid() != 0:
         sys.exit("run with sudo")
     try:
         txt = open(CONF).read()
     except FileNotFoundError:
         txt = ""
-    if "ctrl_interface=" not in txt:
-        txt = HEADER + txt
-    elif "update_config=" not in txt:
-        txt = txt.replace("\n", "\nupdate_config=1\n", 1)
-    with open(CONF + ".tmp", "w") as f:
-        f.write(txt)
-    os.chmod(CONF + ".tmp", 0o600)
-    os.replace(CONF + ".tmp", CONF)
-    subprocess.run(["systemctl", "enable", "wpa_supplicant@" + IFACE], check=False)
-    subprocess.run(["systemctl", "restart", "wpa_supplicant@" + IFACE], check=False)
-    print("Wi-Fi can now be managed from the desktop (group netdev).")
+    out, have_ctrl, have_upd = [], False, False
+    for line in txt.splitlines():
+        t = line.strip()
+        if t.startswith("ctrl_interface=") or t.startswith("ctrl_interface_group="):
+            if not have_ctrl:
+                out.append(CTRL)
+                have_ctrl = True
+            continue
+        if t.startswith("update_config="):
+            if not have_upd:
+                out.append("update_config=1")
+                have_upd = True
+            continue
+        out.append(line)
+    head = ([] if have_ctrl else [CTRL]) + ([] if have_upd else ["update_config=1"])
+    new = "\n".join(head + out) + "\n"
+    changed = new != txt
+    if changed:
+        with open(CONF + ".tmp", "w") as f:
+            f.write(new)
+        os.chmod(CONF + ".tmp", 0o600)
+        os.replace(CONF + ".tmp", CONF)
+    subprocess.run(["groupadd", "-f", "netdev"], check=False)
+    u = desktop_user()
+    if u:
+        subprocess.run(["usermod", "-aG", "netdev", u.pw_name], check=False)
+    unit = "wpa_supplicant@" + IFACE
+    subprocess.run(["systemctl", "enable", unit], check=False, capture_output=True)
+    active = subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+    if changed or not active:
+        subprocess.run(["systemctl", "restart", unit], check=False)
+        print("Wi-Fi control set up (Wi-Fi restarted)%s." % (" for " + u.pw_name if u else ""))
+    else:
+        print("Wi-Fi control already set up%s." % (" for " + u.pw_name if u else ""))
+
+
+def diagnose():
+    """Why the desktop cannot talk to wpa_supplicant: (code, text)."""
+    import grp
+    try:
+        r = subprocess.run([WPA_CLI, "-i", IFACE, "ping"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "no-wpa-cli", "wpa_cli is missing (%s)" % e
+    out = (r.stdout + r.stderr).strip()
+    if "PONG" in out:
+        return None, "ok"
+    try:
+        members = grp.getgrnam("netdev").gr_mem
+        gid = grp.getgrnam("netdev").gr_gid
+    except KeyError:
+        members, gid = [], None
+    import pwd
+    me = pwd.getpwuid(os.getuid()).pw_name
+    if "ermission denied" in out:
+        if me in members and gid not in os.getgroups():
+            return "relogin", "access was just given: restart the tablet once"
+        return "denied", "this user is not in group netdev"
+    if not os.path.exists("/run/wpa_supplicant/" + IFACE):
+        return "no-ctrl", "wpa_supplicant has no control socket for %s" % IFACE
+    return "other", out.splitlines()[-1] if out else "no answer"
 
 
 # ------------------------------------------------------------ wpa_cli --
@@ -68,7 +136,8 @@ class Wifi:
         self.networks = []          # dicts: ssid, signal, secure, freq
         self.saved = {}             # ssid -> id
         self.status = {}
-        self.error = None
+        self.error = None           # None, or a code from diagnose()
+        self.error_text = ""
         self.busy = None            # text while connecting
         self.result = None
         self.result_t = 0
@@ -77,7 +146,9 @@ class Wifi:
     def ok(self):
         out = cli("ping")
         if out != "PONG":
-            self.error = "no-ctrl"
+            self.error, self.error_text = diagnose()
+            if self.error is None:          # answered the second time
+                return True
             return False
         self.error = None
         return True
@@ -182,350 +253,35 @@ class Wifi:
         self.refresh()
 
 
-# ------------------------------------------------------------------ UI --
-import pygame  # noqa: E402
-
-BG, PANEL, BTN, LINE = (30, 36, 48), (40, 47, 62), (49, 58, 77), (62, 72, 92)
-TEXT, DIM, ACCENT, OK, ERR = (230, 230, 230), (150, 158, 172), (74, 111, 165), (90, 200, 140), (230, 110, 100)
-
-KB = {"abc": ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
-      "ABC": ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"],
-      "123": ["1234567890", "@#$%&*-+()", "!\"':;/?,"],
-      "sym": ["[]{}<>^~`|", "\\_=€£¥•.,", "?!'\"/:;"]}
-
-
-def font_file(bold):
-    for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans%s.ttf" % ("-Bold" if bold else ""),):
-        if os.path.exists(p):
-            return p
-    return None
-
-
-class App:
-    def __init__(self, test=False):
-        pygame.init()
-        pygame.display.set_caption("Wi-Fi")
-        self.screen = pygame.display.set_mode((600, 900), pygame.RESIZABLE)
-        self.fonts = {}
-        self.wifi = Wifi()
-        self.mode = "list"          # list | password | hidden
-        self.target = None
-        self.entry = ""
-        self.show_pw = False
-        self.kb = "abc"
-        self.scroll = 0
-        self.hits = []
-        self.msg = None
-        self.msg_t = 0
-        self.scanning = False
-        self.drag = None
-        self.layout()
-        self.rescan()
-
-    def layout(self):
-        self.W, self.H = self.screen.get_size()
-        self.s = max(0.6, min(self.W, self.H) / 600.0)
-
-    def U(self, v):
-        return int(v * self.s)
-
-    def font(self, size, bold=False):
-        k = (int(size * self.s), bold)
-        if k not in self.fonts:
-            self.fonts[k] = pygame.font.Font(font_file(bold), k[0])
-        return self.fonts[k]
-
-    def text(self, s, size, col, pos, anchor="topleft", bold=False, maxw=None):
-        f = self.font(size, bold)
-        if maxw:
-            while s and f.size(s)[0] > maxw:
-                s = s[:-2] + "…" if len(s) > 2 else s[:-1]
-        img = f.render(s, True, col)
-        r = img.get_rect(**{anchor: pos})
-        self.screen.blit(img, r)
-        return r
-
-    def button(self, rect, label, cb, fill=BTN, col=TEXT, size=18, bold=True):
-        r = pygame.Rect(rect)
-        pygame.draw.rect(self.screen, fill, r, border_radius=self.U(8))
-        self.text(label, size, col, r.center, "center", bold)
-        self.hits.append((r, cb))
-
-    def rescan(self):
-        if self.scanning:
-            return
-        self.scanning = True
-
-        def go():
-            self.wifi.refresh(scan=True)
-            self.scanning = False
-        threading.Thread(target=go, daemon=True).start()
-
-    def note(self, s):
-        self.msg, self.msg_t = s, time.time()
-
-    # ---- screens
-    def draw_list(self):
-        U, W = self.U, self.W
-        w = self.wifi
-        y = U(16)
-        self.text("Wi-Fi", 28, TEXT, (U(20), y), bold=True)
-        self.button((W - U(160), y - U(4), U(140), U(50)), "SCANNING" if self.scanning else "SCAN",
-                    self.rescan, size=16)
-        y += U(64)
-        cur = w.connected()
-        box = pygame.Rect(U(12), y, W - U(24), U(70))
-        pygame.draw.rect(self.screen, PANEL, box, border_radius=U(10))
-        if w.error == "no-ctrl":
-            self.text("Wi-Fi control is not set up yet.", 18, ERR, (box.x + U(16), box.y + U(10)))
-            self.text("Once, in a terminal:  sudo n564-wifi --setup", 16, DIM, (box.x + U(16), box.y + U(38)))
-        elif cur:
-            self.text("Connected: " + cur, 20, OK, (box.x + U(16), box.y + U(10)), bold=True, maxw=box.w - U(32))
-            ip = w.status.get("ip_address") or "getting an address…"
-            self.text(ip, 16, DIM, (box.x + U(16), box.y + U(40)))
-        else:
-            st = w.status.get("wpa_state", "").replace("_", " ").lower() or "starting"
-            self.text("Not connected (%s)" % st, 18, DIM, (box.x + U(16), box.y + U(22)))
-        y = box.bottom + U(12)
-        area = pygame.Rect(0, y, W, self.H - y - U(84))
-        rh = U(76)
-        with w.lock:
-            nets = list(w.networks)
-            saved = dict(w.saved)
-        rows = nets + [None]
-        total = len(rows) * rh
-        self.scroll = max(0, min(self.scroll, max(0, total - area.h)))
-        self.list_area = area
-        self.screen.set_clip(area)
-        for i, n in enumerate(rows):
-            r = pygame.Rect(U(12), area.y + i * rh - self.scroll, W - U(24), rh - U(6))
-            if r.bottom < area.y or r.top > area.bottom:
-                continue
-            pygame.draw.rect(self.screen, PANEL, r, border_radius=U(10))
-            if n is None:
-                self.text("Other network…", 20, TEXT, (r.x + U(20), r.centery), "midleft")
-                self.hits.append((r.clip(area), self.open_hidden))
-                continue
-            is_cur = n["ssid"] == cur
-            self.bars(n["signal"], (r.x + U(18), r.centery))
-            self.text(n["ssid"], 21, OK if is_cur else TEXT, (r.x + U(64), r.y + U(10)),
-                      bold=is_cur, maxw=r.w - U(64) - U(150))
-            sub = []
-            sub.append("connected" if is_cur else ("saved" if n["ssid"] in saved else ""))
-            sub.append("5 GHz" if n["freq"] >= 4900 else "2.4 GHz")
-            sub.append("enterprise" if n.get("eap") else "secured" if n["secure"] else "open")
-            self.text(" · ".join(s for s in sub if s), 15, DIM, (r.x + U(64), r.y + U(42)))
-            if n["ssid"] in saved:
-                self.button((r.right - U(130), r.y + U(12), U(116), r.h - U(24)), "FORGET",
-                            lambda s=n["ssid"]: self.forget(s), fill=BTN, size=15)
-            self.hits.append((r.clip(area), lambda n=n: self.pick(n)))
-        self.screen.set_clip(None)
-        if not nets and not self.scanning and w.error is None:
-            self.text("No networks found", 18, DIM, (W // 2, area.y + U(40)), "midtop")
-        self.footer()
-
-    def bars(self, dbm, pos):
-        U = self.U
-        lvl = 4 if dbm > -55 else 3 if dbm > -65 else 2 if dbm > -75 else 1
-        x, y = pos
-        for i in range(4):
-            h = U(8 + 7 * i)
-            col = TEXT if i < lvl else LINE
-            pygame.draw.rect(self.screen, col, (x + i * U(9), y + U(14) - h, U(6), h), border_radius=U(2))
-
-    def footer(self):
-        U = self.U
-        y = self.H - U(76)
-        self.button((U(12), y, self.W - U(24), U(64)), "CLOSE", self.quit, size=18)
-        if self.wifi.busy:
-            self.toast(self.wifi.busy, ACCENT)
-        elif self.wifi.result and time.time() - self.wifi.result_t < 6:
-            kind, s = self.wifi.result
-            self.toast(s, OK if kind == "ok" else ERR)
-        elif self.msg and time.time() - self.msg_t < 4:
-            self.toast(self.msg, ACCENT)
-
-    def toast(self, s, col):
-        U = self.U
-        img = self.font(17, True).render(s, True, (20, 20, 20))
-        r = img.get_rect(midbottom=(self.W // 2, self.H - U(96))).inflate(U(28), U(18))
-        pygame.draw.rect(self.screen, col, r, border_radius=U(10))
-        self.screen.blit(img, img.get_rect(center=r.center))
-
-    def draw_entry(self):
-        U, W = self.U, self.W
-        hidden_ssid = self.mode == "hidden"
-        title = "Network name" if hidden_ssid else self.target["ssid"]
-        self.text(title, 24, TEXT, (U(20), U(18)), bold=True, maxw=W - U(40))
-        self.text("Type the network name (it is case sensitive)" if hidden_ssid
-                  else "Password", 17, DIM, (U(20), U(60)))
-        box = pygame.Rect(U(12), U(92), W - U(24), U(64))
-        pygame.draw.rect(self.screen, PANEL, box, border_radius=U(10))
-        shown = self.entry if (hidden_ssid or self.show_pw) else "•" * len(self.entry)
-        self.text(shown + "|", 22, TEXT, (box.x + U(16), box.centery), "midleft", maxw=box.w - U(32))
-        y = box.bottom + U(12)
-        bw = (W - U(24) - 2 * U(10)) // 3
-        self.button((U(12), y, bw, U(56)), "CANCEL", self.back, size=16)
-        if not hidden_ssid:
-            self.button((U(12) + bw + U(10), y, bw, U(56)), "HIDE" if self.show_pw else "SHOW",
-                        lambda: setattr(self, "show_pw", not self.show_pw), size=16)
-        ok = len(self.entry) >= (1 if hidden_ssid else 8)
-        self.button((W - U(12) - bw, y, bw, U(56)), "NEXT" if hidden_ssid else "CONNECT",
-                    self.submit if ok else (lambda: None), fill=ACCENT if ok else BTN,
-                    col=TEXT if ok else DIM, size=16)
-        if not hidden_ssid and 0 < len(self.entry) < 8:
-            self.text("At least 8 characters", 15, DIM, (U(20), y + U(64)))
-        self.keyboard()
-
-    def keyboard(self):
-        U, W = self.U, self.W
-        kh, gap = U(66), U(7)
-        top = self.H - 4 * (kh + gap) - U(10)
-        pygame.draw.rect(self.screen, PANEL, (0, top - U(8), W, self.H - top + U(8)))
-        kw = (W - U(16) - 9 * gap) / 10
-        rows = KB[self.kb]
-        y = top
-        for i, row in enumerate(rows):
-            extra = i == 2
-            width = (len(row) + (3 if extra else 0)) * kw + (len(row) - 1 + (2 if extra else 0)) * gap
-            x = (W - width) / 2
-            if extra:
-                lab = {"abc": "⇧", "ABC": "⇩", "123": "#+=", "sym": "123"}[self.kb]
-                nxt = {"abc": "ABC", "ABC": "abc", "123": "sym", "sym": "123"}[self.kb]
-                self.button((x, y, kw * 1.5, kh), "SHIFT" if lab in "⇧⇩" else lab,
-                            lambda n=nxt: setattr(self, "kb", n),
-                            fill=ACCENT if self.kb == "ABC" else BTN, size=13)
-                x += kw * 1.5 + gap
-            for ch in row:
-                self.button((x, y, kw, kh), ch, lambda c=ch: self.type(c), size=22, bold=False)
-                x += kw + gap
-            if extra:
-                self.button((x, y, kw * 1.5, kh), "DEL", self.delete, size=14)
-            y += kh + gap
-        w1 = kw * 2 + gap
-        self.button((U(8), y, w1, kh), "ABC" if self.kb in ("123", "sym") else "123",
-                    lambda: setattr(self, "kb", "abc" if self.kb in ("123", "sym") else "123"), size=15)
-        self.button((U(8) + w1 + gap, y, W - U(16) - 2 * (w1 + gap), kh), "space",
-                    lambda: self.type(" "), size=16, bold=False)
-        self.button((W - U(8) - w1, y, w1, kh), "OK", self.submit, fill=ACCENT, size=15)
-
-    # ---- actions
-    def pick(self, n):
-        if self.wifi.busy:
-            return
-        if n["ssid"] == self.wifi.connected():
-            return
-        if n.get("eap"):
-            self.note("ENTERPRISE (EAP) NETWORKS ARE NOT SUPPORTED HERE")
-            return
-        if n["ssid"] in self.wifi.saved or not n["secure"]:
-            self.start(n["ssid"], None)
-        else:
-            self.target, self.entry, self.mode, self.kb = n, "", "password", "abc"
-            self.show_pw = False
-
-    def open_hidden(self):
-        self.target, self.entry, self.mode, self.kb = None, "", "hidden", "abc"
-
-    def submit(self):
-        if len(self.entry) < (1 if self.mode == "hidden" else 8):
-            return
-        if self.mode == "hidden":
-            ssid = self.entry
-            self.target = {"ssid": ssid, "secure": True, "hidden": True}
-            self.entry, self.mode, self.show_pw = "", "password", False
-            return
-        t = self.target
-        self.start(t["ssid"], self.entry, hidden=t.get("hidden", False))
-        self.mode, self.entry = "list", ""
-
-    def start(self, ssid, pw, hidden=False):
-        self.msg_t = time.time()
-        threading.Thread(target=self.wifi.connect, args=(ssid, pw, hidden), daemon=True).start()
-
-    def forget(self, ssid):
-        threading.Thread(target=self.wifi.forget, args=(ssid,), daemon=True).start()
-        self.note("FORGOT %s" % ssid.upper())
-
-    def type(self, c):
-        if len(self.entry) < 63:
-            self.entry += c
-        if self.kb == "ABC":
-            self.kb = "abc"
-
-    def delete(self):
-        self.entry = self.entry[:-1]
-
-    def back(self):
-        self.mode, self.entry = "list", ""
-
-    def quit(self):
-        self.running = False
-
-    # ---- loop
-    def tap(self, pos):
-        for r, cb in reversed(self.hits):
-            if r.collidepoint(pos):
-                cb()
-                return
-
-    def run(self):
-        self.running = True
-        clock = pygame.time.Clock()
-        last_poll = 0
-        while self.running:
-            for ev in pygame.event.get():
-                if ev.type == pygame.QUIT:
-                    self.running = False
-                elif ev.type in (pygame.VIDEORESIZE, pygame.WINDOWSIZECHANGED):
-                    self.screen = pygame.display.get_surface()
-                    self.layout()
-                    self.fonts.clear()
-                elif ev.type == pygame.FINGERDOWN:
-                    p = (ev.x * self.W, ev.y * self.H)
-                    self.drag = (p, self.scroll, False)
-                elif ev.type == pygame.FINGERMOTION and self.drag:
-                    p = (ev.x * self.W, ev.y * self.H)
-                    dy = p[1] - self.drag[0][1]
-                    if abs(dy) > self.U(12) or self.drag[2]:
-                        self.drag = (self.drag[0], self.drag[1], True)
-                        self.scroll = self.drag[1] - dy
-                elif ev.type == pygame.FINGERUP and self.drag:
-                    if not self.drag[2]:
-                        self.tap((ev.x * self.W, ev.y * self.H))
-                    self.drag = None
-                elif ev.type == pygame.MOUSEBUTTONDOWN and not getattr(ev, "touch", False):
-                    if ev.button == 1:
-                        self.tap(ev.pos)
-                    elif ev.button in (4, 5):
-                        self.scroll += self.U(60) * (1 if ev.button == 5 else -1)
-                elif ev.type == pygame.MOUSEWHEEL:
-                    self.scroll -= ev.y * self.U(60)
-                elif ev.type == pygame.KEYDOWN and self.mode != "list":
-                    if ev.key == pygame.K_BACKSPACE:
-                        self.delete()
-                    elif ev.key == pygame.K_RETURN:
-                        self.submit()
-                    elif ev.unicode and ev.unicode.isprintable():
-                        self.type(ev.unicode)
-            if time.time() - last_poll > 3 and not self.scanning and self.mode == "list":
-                last_poll = time.time()
-                threading.Thread(target=self.wifi.refresh, daemon=True).start()
-            self.hits = []
-            self.screen.fill(BG)
-            if self.mode == "list":
-                self.draw_list()
-            else:
-                self.draw_entry()
-            pygame.display.flip()
-            clock.tick(20)
-        pygame.quit()
+# ---------------------------------------------------------------- main --
+def open_page():
+    """Ask the running home screen to show its Wi-Fi page (SIGUSR2)."""
+    run = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        pid = int(open(os.path.join(run, "n564-launcher.pid")).read().strip())
+        with open(os.path.join(run, "n564-launcher.open"), "w") as f:
+            f.write("wifi\n")
+        os.kill(pid, signal.SIGUSR2)
+    except (OSError, ValueError):
+        sys.exit("n564-wifi: the home screen (n564-launcher) is not running; "
+                 "Wi-Fi is in its Settings")
 
 
 def main():
     if "--setup" in sys.argv:
         return setup()
-    App().run()
+    if "--check" in sys.argv:
+        code, text = diagnose()
+        print(text)
+        sys.exit(0 if code is None else 1)
+    if "--status" in sys.argv:
+        w = Wifi()
+        w.refresh()
+        if w.error:
+            sys.exit("cannot reach wpa_supplicant (run: sudo n564-wifi --setup)")
+        print(w.connected() or "not connected")
+        return
+    open_page()
 
 
 if __name__ == "__main__":

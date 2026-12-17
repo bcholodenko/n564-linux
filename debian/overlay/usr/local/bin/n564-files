@@ -1,0 +1,2301 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""n564-files ("Files"): touch file manager for the MiTAC N564.
+
+Big rows or a thumbnail grid, places (Home, Pictures, Downloads, the SD card,
+Trash...) in a side panel, a path bar to jump back up, swipe right to go back.
+Hold a file to select it, then copy, move, rename, delete (to the Trash when
+it is on the tablet's own storage) or look at its details. Pictures and text
+files open in built-in viewers, sound files play in a bar at the bottom, PDFs
+and web pages open in the browser.
+
+  n564-files [FOLDER | FILE | file://URI]
+  n564-files --screenshot out.png [--size WxH] [--state STATE] [FOLDER]
+        draw one frame and exit (STATE: list grid select places menu info
+        input image text job)
+"""
+import argparse
+import datetime
+import errno
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+HOME = os.path.expanduser("~")
+CONFIG = os.path.expanduser("~/.config/n564-files.json")
+USER_SETTINGS = os.path.expanduser("~/.config/n564-settings.json")
+THUMBS = os.path.expanduser("~/.cache/n564-files/thumbs")
+TRASH = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "Trash")
+TRASH_FILES = os.path.join(TRASH, "files")
+TRASH_INFO = os.path.join(TRASH, "info")
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+TEXT_MAX = 512 * 1024
+LONG_PRESS = 0.5
+
+BG = (9, 11, 14)
+PANEL = (15, 19, 24)
+PANEL_HI = (30, 38, 46)
+LINE = (46, 54, 62)
+TEXT = (232, 237, 242)
+DIM = (128, 138, 148)
+ACCENT = (86, 240, 160)
+WARN = (255, 176, 32)
+ALERT = (255, 76, 76)
+
+FONTS = {
+    "sans": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-Medium.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexSansCondensed-Medium.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+    "bold": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexSansCondensed-SemiBold.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexSansCondensed-SemiBold.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"],
+    "mono": ["/usr/share/fonts/truetype/ibm-plex/IBMPlexMono-Medium.ttf",
+             "/usr/share/fonts/opentype/ibm-plex/IBMPlexMono-Medium.otf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
+}
+
+EXT = {}
+for _kind, _exts in {
+    "image": "jpg jpeg png gif bmp webp tif tiff",
+    "audio": "mp3 ogg oga flac wav opus m4a aac",
+    "video": "mp4 mkv webm avi mov m4v mpg mpeg",
+    "text": "txt md log conf cfg ini csv tsv rst nfo",
+    "code": "json yaml yml xml toml sh py c h cpp rs go js ts css desktop service timer "
+            "rules list patch diff dts dtsi",
+    "pdf": "pdf",
+    "web": "html htm svg",
+    "archive": "zip tar gz tgz xz bz2 7z zst deb rar",
+    "map": "gpx kml kmz mbtiles pmtiles geojson osm pbf sqlite",
+}.items():
+    for _e in _exts.split():
+        EXT[_e] = _kind
+
+KIND_NAME = {"dir": "Folder", "image": "Picture", "audio": "Sound", "video": "Video",
+             "text": "Text", "code": "Text (code/config)", "pdf": "PDF document",
+             "web": "Web page", "archive": "Archive", "map": "Map or GPS data", "file": "File"}
+KIND_COLOR = {"dir": ACCENT, "image": (120, 190, 255), "audio": (255, 140, 190),
+              "video": (190, 150, 255), "text": TEXT, "code": (255, 210, 120),
+              "pdf": (255, 120, 100), "web": (120, 190, 255), "archive": (210, 180, 140),
+              "map": ACCENT, "file": DIM}
+SORTS = ["name", "date", "size", "type"]
+
+
+# ---- files ------------------------------------------------------------------
+
+def kind_of(name, is_dir):
+    if is_dir:
+        return "dir"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name[1:] else ""
+    return EXT.get(ext, "file")
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or u == "TB":
+            return ("%d %s" % (n, u)) if u == "B" else ("%.1f %s" % (n, u))
+        n /= 1000.0
+
+
+def clock24():
+    try:
+        return bool(json.load(open(USER_SETTINGS)).get("clock_24h", True))
+    except (OSError, ValueError):
+        return True
+
+
+def when(t, h24=True):
+    if not t:
+        return ""
+    d = datetime.datetime.fromtimestamp(t)
+    now = datetime.datetime.now()
+    hm = d.strftime("%H:%M") if h24 else d.strftime("%I:%M %p").lstrip("0")
+    if d.date() == now.date():
+        return "Today " + hm
+    if d.date() == (now - datetime.timedelta(days=1)).date():
+        return "Yesterday " + hm
+    if d.year == now.year:
+        return d.strftime("%b %d").replace(" 0", " ")
+    return d.strftime("%b %d %Y").replace(" 0", " ")
+
+
+def natural(s):
+    return [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", s.casefold())]
+
+
+class Entry:
+    __slots__ = ("name", "path", "is_dir", "size", "mtime", "kind", "link", "origin")
+
+    def __init__(self, path, name=None):
+        self.path = path
+        self.name = name or os.path.basename(path.rstrip("/")) or "/"
+        self.link = os.path.islink(path)
+        self.origin = None
+        try:
+            st = os.stat(path)
+            self.is_dir = stat.S_ISDIR(st.st_mode)
+            self.size, self.mtime = st.st_size, st.st_mtime
+        except OSError:
+            self.is_dir, self.size, self.mtime = False, 0, 0
+        self.kind = kind_of(self.name, self.is_dir)
+
+
+def list_dir(path, hidden, sort):
+    out = []
+    with os.scandir(path) as it:
+        for de in it:
+            if not hidden and de.name.startswith("."):
+                continue
+            out.append(Entry(de.path, de.name))
+    if sort == "date":
+        out.sort(key=lambda e: -e.mtime)
+    elif sort == "size":
+        out.sort(key=lambda e: (-e.size, natural(e.name)))
+    elif sort == "type":
+        out.sort(key=lambda e: (e.kind, e.name.rsplit(".", 1)[-1].lower() if "." in e.name else "",
+                                natural(e.name)))
+    else:
+        out.sort(key=lambda e: natural(e.name))
+    out.sort(key=lambda e: not e.is_dir)       # folders first (stable)
+    return out
+
+
+def unique_name(folder, name, is_dir=False):
+    if not os.path.lexists(os.path.join(folder, name)):
+        return name
+    stem, ext = (name, "") if is_dir or "." not in name[1:] else (name.rsplit(".", 1)[0], "." + name.rsplit(".", 1)[1])
+    i = 2
+    while os.path.lexists(os.path.join(folder, "%s %d%s" % (stem, i, ext))):
+        i += 1
+    return "%s %d%s" % (stem, i, ext)
+
+
+def mounts():
+    """Removable drives mounted by udiskie: [(label, mountpoint, device)]."""
+    out = []
+    try:
+        for line in open("/proc/mounts"):
+            dev, mp = line.split()[:2]
+            mp = mp.replace("\\040", " ")
+            if mp.startswith(("/media/", "/run/media/")) and mp.count("/") >= 3:
+                out.append((os.path.basename(mp), mp, dev))
+    except OSError:
+        pass
+    return out
+
+
+def drive_of(path):
+    for m in mounts():
+        if path == m[1] or path.startswith(m[1] + "/"):
+            return m
+    return None
+
+
+def same_fs(a, b):
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def trash_origin(name):
+    try:
+        for line in open(os.path.join(TRASH_INFO, name + ".trashinfo")):
+            if line.startswith("Path="):
+                return urllib.parse.unquote(line[5:].strip())
+    except OSError:
+        pass
+    return None
+
+
+def trash_put(path):
+    os.makedirs(TRASH_FILES, exist_ok=True)
+    os.makedirs(TRASH_INFO, exist_ok=True)
+    base = os.path.basename(path.rstrip("/"))
+    name, i = base, 2
+    while os.path.lexists(os.path.join(TRASH_FILES, name)) or \
+            os.path.lexists(os.path.join(TRASH_INFO, name + ".trashinfo")):
+        name = "%s.%d" % (base, i)
+        i += 1
+    info = os.path.join(TRASH_INFO, name + ".trashinfo")
+    with open(info, "w") as f:
+        f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
+            urllib.parse.quote(os.path.abspath(path)), time.strftime("%Y-%m-%dT%H:%M:%S")))
+    try:
+        os.rename(path, os.path.join(TRASH_FILES, name))
+    except OSError:
+        os.unlink(info)
+        raise
+
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+# ---- background work ----------------------------------------------------------
+
+class Cancelled(Exception):
+    pass
+
+
+class Job(threading.Thread):
+    """Copy, move, trash, delete or restore a list of paths."""
+    VERB = {"copy": "COPYING", "move": "MOVING", "trash": "MOVING TO TRASH",
+            "delete": "DELETING", "restore": "RESTORING", "empty": "EMPTYING TRASH"}
+
+    def __init__(self, op, paths, dest=None, done=None):
+        super().__init__(daemon=True)
+        self.op, self.paths, self.dest, self.done_cb = op, list(paths), dest, done
+        self.total = self.copied = 0
+        self.index, self.current = 0, ""
+        self.errors = []
+        self.cancel = False
+        self.finished = False
+
+    @property
+    def label(self):
+        n = len(self.paths)
+        return "%s %d OF %d" % (self.VERB[self.op], min(self.index + 1, n), n) if n > 1 else \
+            "%s %s" % (self.VERB[self.op], self.current.upper())
+
+    @property
+    def fraction(self):
+        if self.op in ("copy", "move") and self.total:
+            return min(1.0, self.copied / self.total)
+        return self.index / max(1, len(self.paths))
+
+    def run(self):
+        if self.op in ("copy", "move"):
+            for p in self.paths:
+                self.total += self.tree_size(p)
+        for self.index, p in enumerate(self.paths):
+            if self.cancel:
+                break
+            self.current = os.path.basename(p.rstrip("/"))
+            try:
+                getattr(self, "do_" + self.op)(p)
+            except Cancelled:
+                break
+            except OSError as e:
+                self.errors.append("%s: %s" % (self.current, e.strerror or e))
+            except shutil.Error as e:
+                self.errors.append("%s: %s" % (self.current, e))
+        self.index = len(self.paths)
+        self.finished = True
+        if self.done_cb:
+            self.done_cb(self)
+
+    @staticmethod
+    def tree_size(p):
+        if os.path.islink(p) or not os.path.isdir(p):
+            try:
+                return os.lstat(p).st_size
+            except OSError:
+                return 0
+        n = 0
+        for root, dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    n += os.lstat(os.path.join(root, f)).st_size
+                except OSError:
+                    pass
+        return n
+
+    def check_target(self, src):
+        dst_dir = os.path.realpath(self.dest)
+        real = os.path.realpath(src)
+        if os.path.isdir(src) and (dst_dir == real or dst_dir.startswith(real + "/")):
+            raise OSError(errno.EINVAL, "cannot put a folder inside itself")
+
+    def copy_file(self, src, dst):
+        with open(src, "rb") as fi, open(dst, "wb") as fo:
+            while True:
+                if self.cancel:
+                    fo.close()
+                    os.unlink(dst)
+                    raise Cancelled()
+                b = fi.read(1 << 20)
+                if not b:
+                    break
+                fo.write(b)
+                self.copied += len(b)
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass                    # exFAT cards keep no permissions
+
+    def copy_any(self, src, dst):
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+        elif os.path.isdir(src):
+            os.mkdir(dst)
+            for name in sorted(os.listdir(src)):
+                self.copy_any(os.path.join(src, name), os.path.join(dst, name))
+            try:
+                shutil.copystat(src, dst)
+            except OSError:
+                pass
+        else:
+            self.copy_file(src, dst)
+
+    def do_copy(self, src):
+        self.check_target(src)
+        name = unique_name(self.dest, os.path.basename(src.rstrip("/")), os.path.isdir(src))
+        self.copy_any(src, os.path.join(self.dest, name))
+
+    def do_move(self, src):
+        self.check_target(src)
+        if os.path.dirname(src.rstrip("/")) == self.dest.rstrip("/"):
+            return
+        name = unique_name(self.dest, os.path.basename(src.rstrip("/")), os.path.isdir(src))
+        dst = os.path.join(self.dest, name)
+        try:
+            os.rename(src, dst)
+            self.copied += self.tree_size(dst)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            self.copy_any(src, dst)         # other drive: copy, then remove the original
+            remove(src)
+
+    def do_trash(self, p):
+        trash_put(p)
+
+    def do_delete(self, p):
+        remove(p)
+        info = os.path.join(TRASH_INFO, os.path.basename(p) + ".trashinfo")
+        if os.path.dirname(p) == TRASH_FILES and os.path.exists(info):
+            os.unlink(info)
+
+    def do_restore(self, p):
+        name = os.path.basename(p)
+        orig = trash_origin(name)
+        if not orig:
+            raise OSError(errno.ENOENT, "no record of where it came from")
+        folder = os.path.dirname(orig)
+        os.makedirs(folder, exist_ok=True)
+        os.rename(p, os.path.join(folder, unique_name(folder, os.path.basename(orig), os.path.isdir(p))))
+        os.unlink(os.path.join(TRASH_INFO, name + ".trashinfo"))
+
+    def do_empty(self, p):
+        self.do_delete(p)
+
+
+class Thumbnailer(threading.Thread):
+    """Small pictures for the grid and list, cached on disk."""
+
+    def __init__(self, app):
+        super().__init__(daemon=True)
+        self.app = app
+        self.want = []
+        self.cv = threading.Condition()
+        self.done = {}
+        self.failed = set()
+
+    def request(self, e, px):
+        key = (e.path, e.mtime, e.size)
+        if key in self.done or key in self.failed:
+            return self.done.get(key)
+        with self.cv:
+            if key not in self.want:
+                self.want.append(key)
+                self.cv.notify()
+        return None
+
+    def forget_queue(self):
+        with self.cv:
+            self.want.clear()
+
+    def run(self):
+        while True:
+            with self.cv:
+                while not self.want:
+                    self.cv.wait()
+                key = self.want.pop()               # newest request first (what is on screen)
+            try:
+                self.done[key] = self.make(key)
+            except Exception:
+                self.failed.add(key)
+            self.app.dirty = True
+
+    def make(self, key):
+        import hashlib
+        pg = self.app.pg
+        path, mtime, size = key
+        h = hashlib.md5(("%s|%s|%s" % key).encode()).hexdigest()
+        cache = os.path.join(THUMBS, h + ".png")
+        if os.path.exists(cache):
+            return pg.image.load(cache).convert()
+        img = load_picture(pg, path, 192, 192)
+        try:
+            os.makedirs(THUMBS, exist_ok=True)
+            pg.image.save(img, cache)
+        except (OSError, pg.error):
+            pass
+        return img
+
+
+def load_picture(pg, path, mw, mh):
+    """Picture scaled to fit mw x mh, turned the right way up (EXIF)."""
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(path)
+        im.draft("RGB", (mw, mh))                   # JPEG: decode at 1/2..1/8 size, much faster
+        im = ImageOps.exif_transpose(im)
+        im = im.convert("RGB")
+        im.thumbnail((mw, mh))
+        return pg.image.frombytes(im.tobytes(), im.size, "RGB")
+    except ImportError:
+        surf = pg.image.load(path)
+        w, h = surf.get_size()
+        k = min(mw / w, mh / h, 1.0)
+        return pg.transform.smoothscale(surf, (max(1, int(w * k)), max(1, int(h * k))))
+
+
+# ---- icons -------------------------------------------------------------------
+
+def _lines(pg, surf, pts, w, col, closed=False):
+    pts = [(int(x), int(y)) for x, y in pts]
+    if closed:
+        pts = pts + [pts[0]]
+    pg.draw.lines(surf, col, False, pts, max(1, int(w)))
+    for p in pts:
+        pg.draw.circle(surf, col, p, max(1, int(w / 2)))
+
+
+def draw_glyph(pg, surf, kind, S, col, font=None):
+    """Line drawings in a S x S square (drawn large, scaled down for smooth edges)."""
+    w = S * 0.065
+    P = lambda *xy: [(x * S, y * S) for x, y in zip(xy[::2], xy[1::2])]
+    page = P(.24, .10, .62, .10, .80, .28, .80, .90, .24, .90)
+    if kind == "dir":
+        _lines(pg, surf, P(.08, .78, .08, .20, .38, .20, .46, .29, .92, .29, .92, .78), w, col, True)
+        _lines(pg, surf, P(.08, .40, .92, .40), w, col)
+    elif kind in ("text", "code", "pdf", "web", "archive", "file", "doc"):
+        _lines(pg, surf, page, w, col, True)
+        _lines(pg, surf, P(.62, .10, .62, .28, .80, .28), w * 0.8, col)
+        if kind in ("text", "doc"):
+            for y in (.44, .57, .70):
+                _lines(pg, surf, P(.34, y, .70, y), w * 0.7, col)
+        elif kind == "code":
+            _lines(pg, surf, P(.44, .46, .34, .58, .44, .70), w * 0.8, col)
+            _lines(pg, surf, P(.60, .46, .70, .58, .60, .70), w * 0.8, col)
+        elif kind == "archive":
+            for i in range(5):
+                y = .16 + i * .12
+                _lines(pg, surf, P(.46, y, .52, y), w * 0.9, col)
+            pg.draw.rect(surf, col, (int(.42 * S), int(.72 * S), int(.14 * S), int(.10 * S)), int(w * 0.6))
+        elif kind in ("pdf", "web") and font:
+            t = font.render("PDF" if kind == "pdf" else "</>", True, col)
+            surf.blit(t, t.get_rect(center=(int(.52 * S), int(.60 * S))))
+    elif kind == "image":
+        pg.draw.rect(surf, col, (int(.10 * S), int(.18 * S), int(.80 * S), int(.64 * S)), int(w),
+                     border_radius=int(.06 * S))
+        pg.draw.polygon(surf, col, P(.16, .76, .40, .46, .56, .64, .66, .54, .84, .76))
+        pg.draw.circle(surf, col, (int(.68 * S), int(.36 * S)), int(.07 * S))
+    elif kind in ("audio", "music"):
+        _lines(pg, surf, P(.40, .74, .40, .22, .80, .14, .80, .64), w, col)
+        pg.draw.circle(surf, col, (int(.30 * S), int(.74 * S)), int(.12 * S))
+        pg.draw.circle(surf, col, (int(.70 * S), int(.66 * S)), int(.12 * S))
+    elif kind == "video":
+        pg.draw.rect(surf, col, (int(.10 * S), int(.20 * S), int(.80 * S), int(.60 * S)), int(w),
+                     border_radius=int(.06 * S))
+        pg.draw.polygon(surf, col, P(.42, .36, .66, .50, .42, .64))
+    elif kind == "map":
+        _lines(pg, surf, P(.10, .24, .36, .14, .64, .26, .90, .16, .90, .78, .64, .88, .36, .76, .10, .86),
+               w, col, True)
+        _lines(pg, surf, P(.36, .14, .36, .76), w * 0.7, col)
+        _lines(pg, surf, P(.64, .26, .64, .88), w * 0.7, col)
+    elif kind == "home":
+        _lines(pg, surf, P(.12, .48, .50, .14, .88, .48), w, col)
+        _lines(pg, surf, P(.22, .40, .22, .86, .78, .86, .78, .40), w, col)
+        _lines(pg, surf, P(.42, .86, .42, .62, .58, .62, .58, .86), w * 0.8, col)
+    elif kind == "download":
+        _lines(pg, surf, P(.50, .12, .50, .62), w, col)
+        _lines(pg, surf, P(.30, .44, .50, .64, .70, .44), w, col)
+        _lines(pg, surf, P(.14, .64, .14, .86, .86, .86, .86, .64), w, col)
+    elif kind == "sd":
+        _lines(pg, surf, P(.26, .08, .62, .08, .78, .24, .78, .92, .26, .92), w, col, True)
+        for x in (.38, .50, .62):
+            _lines(pg, surf, P(x, .18, x, .32), w * 0.8, col)
+    elif kind == "trash":
+        _lines(pg, surf, P(.14, .24, .86, .24), w, col)
+        _lines(pg, surf, P(.38, .24, .42, .12, .58, .12, .62, .24), w * 0.8, col)
+        _lines(pg, surf, P(.22, .24, .28, .90, .72, .90, .78, .24), w, col)
+        for x in (.40, .60):
+            _lines(pg, surf, P(x, .38, x, .76), w * 0.7, col)
+    elif kind == "system":
+        pg.draw.rect(surf, col, (int(.12 * S), int(.30 * S), int(.76 * S), int(.40 * S)), int(w),
+                     border_radius=int(.06 * S))
+        pg.draw.circle(surf, col, (int(.72 * S), int(.50 * S)), int(.06 * S))
+        _lines(pg, surf, P(.24, .50, .50, .50), w * 0.8, col)
+    elif kind == "nav":
+        pg.draw.polygon(surf, col, P(.50, .08, .82, .88, .50, .68, .18, .88))
+    elif kind == "back":
+        _lines(pg, surf, P(.62, .16, .30, .50, .62, .84), w * 1.4, col)
+    elif kind == "up":
+        _lines(pg, surf, P(.16, .62, .50, .30, .84, .62), w * 1.4, col)
+    elif kind == "dots":
+        for y in (.22, .50, .78):
+            pg.draw.circle(surf, col, (int(.5 * S), int(y * S)), int(.09 * S))
+    elif kind == "places":
+        pg.draw.rect(surf, col, (int(.10 * S), int(.16 * S), int(.80 * S), int(.68 * S)), int(w),
+                     border_radius=int(.06 * S))
+        _lines(pg, surf, P(.38, .16, .38, .84), w, col)
+        for y in (.32, .46, .60):
+            _lines(pg, surf, P(.18, y, .28, y), w * 0.8, col)
+    elif kind == "check":
+        _lines(pg, surf, P(.18, .52, .40, .74, .82, .28), w * 1.6, col)
+    elif kind == "eject":
+        pg.draw.polygon(surf, col, P(.50, .16, .86, .58, .14, .58))
+        pg.draw.rect(surf, col, (int(.14 * S), int(.70 * S), int(.72 * S), int(.12 * S)))
+    elif kind == "close":
+        _lines(pg, surf, P(.22, .22, .78, .78), w * 1.4, col)
+        _lines(pg, surf, P(.22, .78, .78, .22), w * 1.4, col)
+    elif kind == "play":
+        pg.draw.polygon(surf, col, P(.28, .16, .84, .50, .28, .84))
+    elif kind == "stop":
+        pg.draw.rect(surf, col, (int(.22 * S), int(.22 * S), int(.56 * S), int(.56 * S)))
+    elif kind == "plus":
+        _lines(pg, surf, P(.50, .16, .50, .84), w * 1.3, col)
+        _lines(pg, surf, P(.16, .50, .84, .50), w * 1.3, col)
+
+
+# ---- app ---------------------------------------------------------------------
+
+def swaymsg(*a):
+    try:
+        return subprocess.run(["swaymsg", *a], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def spawn(cmd, cwd=None):
+    try:
+        subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def keyboard(show):
+    """Show or hide the on-screen keyboard (wvkbd: USR2 shows, USR1 hides)."""
+    subprocess.run(["pkill", "-USR2" if show else "-USR1", "-x", "wvkbd-mobintl"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Files:
+    def __init__(self, args):
+        import pygame
+        self.pg, self.args = pygame, args
+        os.environ.setdefault("SDL_VIDEO_WAYLAND_WMCLASS", "n564-files")
+        os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+        if args.screenshot:
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+        pygame.display.init()
+        pygame.font.init()
+        pygame.display.set_caption("Files")
+        size = tuple(int(v) for v in args.size.split("x")) if args.screenshot else (600, 1024)
+        self.screen = pygame.display.set_mode(size, 0 if args.screenshot else pygame.RESIZABLE)
+        if not args.screenshot:
+            pygame.mouse.set_visible(False)
+        pygame.key.set_repeat(400, 40)
+        self.cfg = {"view": "list", "sort": "name", "hidden": False}
+        try:
+            self.cfg.update(json.load(open(CONFIG)))
+        except (OSError, ValueError):
+            pass
+        self.fonts, self.tcache, self.gcache = {}, {}, {}
+        self.h24 = clock24()
+        self.path = HOME
+        self.entries, self.error = [], None
+        self.dir_stamp = None
+        self.history = []
+        self.scroll, self.content_h = 0.0, 0
+        self.vel = 0.0
+        self.sel = []                   # selected paths, in tap order
+        self.select_mode = False
+        self.clip = None                # ("copy" | "move", [paths])
+        self.job = None
+        self.modal = None
+        self.drawer = False
+        self.player = None
+        self.mode = "browse"            # browse | image | text
+        self.iv = self.tv = None
+        self.toast, self.toast_t = None, 0
+        self.press = None
+        self.last_tap = (0, (0, 0))
+        self.hits = []
+        self.dirty = True
+        self.places_cache, self.places_t = None, 0
+        self.thumbs = Thumbnailer(self)
+        self.thumbs.start()
+        self.layout()
+
+    # -- config
+
+    def save_cfg(self):
+        try:
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            with open(CONFIG + ".tmp", "w") as f:
+                json.dump(self.cfg, f)
+            os.replace(CONFIG + ".tmp", CONFIG)
+        except OSError:
+            pass
+
+    # -- drawing helpers
+
+    def font(self, kind, size):
+        px = max(9, int(size * self.s))
+        if (kind, px) not in self.fonts:
+            path = next((p for p in FONTS[kind] if os.path.exists(p)), None)
+            self.fonts[(kind, px)] = self.pg.font.Font(path, px)
+        return self.fonts[(kind, px)]
+
+    def fit(self, s, kind, size, maxw, middle=False):
+        f = self.font(kind, size)
+        if f.size(s)[0] <= maxw:
+            return s
+        if middle and len(s) > 8:                    # keep the extension visible
+            lo, hi = 1, len(s) - 1
+            while lo < hi:
+                k = (lo + hi + 1) // 2
+                a = s[:k - k // 3] + "…" + s[len(s) - k // 3:]
+                if f.size(a)[0] <= maxw:
+                    lo = k
+                else:
+                    hi = k - 1
+            k = lo
+            return s[:k - k // 3] + "…" + s[len(s) - k // 3:]
+        while s and f.size(s + "…")[0] > maxw:
+            s = s[:-1]
+        return s + "…"
+
+    def render(self, s, kind, size, color, track=0):
+        key = (s, kind, size, color, track, self.s)
+        surf = self.tcache.get(key)
+        if surf is None:
+            f = self.font(kind, size)
+            if track:
+                gap = max(1, int(track * self.s))
+                gl = [f.render(c, True, color) for c in s]
+                surf = self.pg.Surface((max(1, sum(g.get_width() for g in gl) + gap * (len(gl) - 1)),
+                                        f.get_height()), self.pg.SRCALPHA)
+                x = 0
+                for g in gl:
+                    surf.blit(g, (x, 0))
+                    x += g.get_width() + gap
+            else:
+                surf = f.render(s, True, color)
+            if len(self.tcache) > 600:
+                self.tcache.clear()
+            self.tcache[key] = surf
+        return surf
+
+    def text(self, s, kind, size, color, pos, anchor="topleft", track=0):
+        surf = self.render(s, kind, size, color, track)
+        r = surf.get_rect(**{anchor: pos})
+        self.screen.blit(surf, r)
+        return r
+
+    def glyph(self, kind, px, color, pos, anchor="center"):
+        px = max(8, int(px))
+        key = (kind, px, color)
+        surf = self.gcache.get(key)
+        if surf is None:
+            pg, S = self.pg, px * 4
+            big = pg.Surface((S, S), pg.SRCALPHA)
+            draw_glyph(pg, big, kind, S, color, self.pg.font.Font(
+                next((p for p in FONTS["bold"] if os.path.exists(p)), None), max(8, int(S * 0.2))))
+            surf = pg.transform.smoothscale(big, (px, px))
+            if len(self.gcache) > 400:
+                self.gcache.clear()
+            self.gcache[key] = surf
+        r = surf.get_rect(**{anchor: pos})
+        self.screen.blit(surf, r)
+        return r
+
+    def hit(self, r, cb, key):
+        self.hits.append((self.pg.Rect(r), cb, key))
+
+    def pressed(self, key):
+        return self.press is not None and self.press.get("key") == key and not self.press.get("moved")
+
+    def button(self, r, label, cb, key, color=TEXT, border=LINE, fill=None, glyph=None, enabled=True):
+        r = self.pg.Rect(r)
+        col = color if enabled else LINE
+        if self.pressed(key) and enabled:
+            self.pg.draw.rect(self.screen, PANEL_HI, r)
+        elif fill != "none":
+            self.pg.draw.rect(self.screen, fill or PANEL, r)
+        if border:
+            self.pg.draw.rect(self.screen, border if enabled else LINE, r, 1)
+        if glyph and label:
+            g = int(22 * self.s)
+            t = self.render(label, "mono", 13, col, 1)
+            wtot = g + int(8 * self.s) + t.get_width()
+            x = r.centerx - wtot // 2
+            self.glyph(glyph, g, col, (x + g // 2, r.centery))
+            self.screen.blit(t, t.get_rect(midleft=(x + g + int(8 * self.s), r.centery)))
+        elif glyph:
+            self.glyph(glyph, min(r.h, r.w) * 0.42, col, r.center)
+        else:
+            self.text(label, "mono", 14, col, r.center, "center", track=1)
+        if enabled:
+            self.hit(r, cb, key)
+
+    def say(self, msg):
+        self.toast, self.toast_t = msg, time.monotonic()
+        self.dirty = True
+
+    # -- layout
+
+    def layout(self):
+        self.W, self.H = self.screen.get_size()
+        self.s = max(0.6, min(self.W, self.H) / 600.0)
+        self.landscape = self.W > self.H
+        self.hdr = int(68 * self.s)
+        self.crumb = int(44 * self.s)
+        self.side = int(240 * self.s) if self.landscape else 0
+        self.row = int(76 * self.s)
+        self.cols = max(3, int((self.W - self.side) / (150 * self.s)))
+        self.tcache.clear()
+        if self.iv:
+            self.iv["scaled"] = None
+            self.load_image()
+        if self.tv:
+            self.wrap_text()
+        self.dirty = True
+
+    # -- places and paths
+
+    def places(self):
+        now = time.monotonic()
+        if self.places_cache is not None and now - self.places_t < 2:
+            return self.places_cache
+        out = [("Home", HOME, "home", None)]
+        for name, icon in (("Documents", "doc"), ("Downloads", "download"), ("Pictures", "image"),
+                           ("Music", "music"), ("Videos", "video"), ("Maps", "map"),
+                           ("Navigator", "nav")):
+            p = os.path.join(HOME, name)
+            if os.path.isdir(p):
+                out.append((name, p, icon, None))
+        for label, mp, dev in mounts():
+            out.append((label, mp, "sd", dev))
+        out.append(("Trash", TRASH_FILES, "trash", None))
+        out.append(("System", "/", "system", None))
+        self.places_cache, self.places_t = out, now
+        return out
+
+    def place_root(self, path):
+        """(label, root) of the place a path is in."""
+        best = ("System", "/")
+        for label, p, icon, dev in self.places():
+            if p in (HOME,) or icon in ("sd", "trash"):
+                if path == p or path.startswith(p.rstrip("/") + "/"):
+                    if len(p) > len(best[1]):
+                        best = (label, p)
+        return best
+
+    def title(self):
+        label, root = self.place_root(self.path)
+        if self.path == root:
+            return label
+        return os.path.basename(self.path)
+
+    @property
+    def in_trash(self):
+        return self.path == TRASH_FILES
+
+    # -- browsing
+
+    def load(self, keep_scroll=False):
+        self.error = None
+        try:
+            if self.in_trash:
+                os.makedirs(TRASH_FILES, exist_ok=True)
+            self.entries = list_dir(self.path, self.cfg["hidden"], self.cfg["sort"])
+            if self.in_trash:
+                for e in self.entries:
+                    e.origin = trash_origin(e.name)
+        except OSError as e:
+            self.entries, self.error = [], e.strerror or str(e)
+        try:
+            self.dir_stamp = os.stat(self.path).st_mtime_ns
+        except OSError:
+            self.dir_stamp = None
+        paths = {e.path for e in self.entries}
+        self.sel = [p for p in self.sel if p in paths]
+        if not keep_scroll:
+            self.scroll, self.vel = 0.0, 0.0
+        self.thumbs.forget_queue()
+        self.dirty = True
+
+    def go(self, path, push=True):
+        path = os.path.abspath(path)
+        if not os.path.isdir(path):
+            self.say("CANNOT OPEN " + os.path.basename(path).upper())
+            return
+        if push and path != self.path:
+            self.history.append((self.path, self.scroll))
+        self.path = path
+        self.sel, self.select_mode = [], False
+        self.drawer = False
+        self.load()
+
+    def back(self):
+        if self.select_mode:
+            self.end_select()
+        elif self.history:
+            path, sc = self.history.pop()
+            if os.path.isdir(path):
+                self.path = path
+                self.load()
+                self.scroll = sc
+                self.clamp_scroll()
+            else:
+                self.back()
+        elif self.path != "/":
+            self.go(os.path.dirname(self.path.rstrip("/")) or "/", push=False)
+
+    def check_changes(self):
+        try:
+            st = os.stat(self.path).st_mtime_ns
+        except OSError:
+            if not os.path.isdir(self.path):
+                self.go(HOME, push=False)
+            return
+        if st != self.dir_stamp:
+            self.load(keep_scroll=True)
+
+    # -- open
+
+    def open_entry(self, e):
+        if e.is_dir:
+            self.go(e.path)
+            return
+        k = e.kind
+        if k == "image":
+            pics = [x.path for x in self.entries if x.kind == "image"]
+            self.open_image(pics, pics.index(e.path) if e.path in pics else 0)
+        elif k in ("text", "code") or (k == "file" and self.looks_text(e.path)):
+            self.open_text(e.path)
+        elif k == "audio":
+            self.play(e)
+        elif k in ("pdf", "web") and self.browser():
+            spawn([self.browser(), e.path])
+            self.say("OPENING IN THE BROWSER")
+        elif k == "video" and shutil.which("mpv"):
+            spawn(["mpv", "--fs", e.path])
+        elif k in ("video", "audio") and shutil.which("vlc"):
+            spawn(["vlc", e.path])
+        elif k == "map" and e.name.endswith((".pmtiles", ".mbtiles")) and "Maps" not in self.path:
+            self.say("COPY MAPS TO HOME › MAPS FOR NAVIGATOR")
+        elif shutil.which("xdg-open") and k not in ("archive",):
+            spawn(["xdg-open", e.path])
+            self.say("OPENING " + e.name.upper())
+        else:
+            self.say("NO APP OPENS THIS KIND OF FILE")
+
+    @staticmethod
+    def browser():
+        return next((b for b in ("firefox-esr", "firefox", "chromium") if shutil.which(b)), None)
+
+    @staticmethod
+    def looks_text(path):
+        try:
+            if os.path.getsize(path) > 4 * 1024 * 1024:
+                return False
+            b = open(path, "rb").read(4096)
+            if b"\0" in b:
+                return False
+            b.decode("utf-8")
+            return True
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    # -- picture viewer
+
+    def open_image(self, paths, i):
+        self.mode = "image"
+        self.iv = {"paths": paths, "i": i, "surf": None, "scaled": None, "zoom": 1.0,
+                   "off": [0, 0], "bars": True, "err": None, "gen": 0}
+        self.load_image()
+
+    def load_image(self):
+        iv = self.iv
+        iv["gen"] += 1
+        gen, path = iv["gen"], iv["paths"][iv["i"]]
+        iv["surf"], iv["scaled"], iv["err"] = None, None, None
+        iv["zoom"], iv["off"] = 1.0, [0, 0]
+        mx = int(max(self.W, self.H) * 1.5)
+
+        def work():
+            try:
+                surf = load_picture(self.pg, path, mx, mx)
+                err = None
+            except Exception as e:
+                surf, err = None, str(e) or "cannot read this picture"
+            if self.iv is iv and iv["gen"] == gen:
+                iv["surf"], iv["err"] = surf, err
+                self.dirty = True
+        if self.args.screenshot:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+        self.dirty = True
+
+    def image_step(self, d):
+        iv = self.iv
+        n = len(iv["paths"])
+        if n > 1:
+            iv["i"] = (iv["i"] + d) % n
+            self.load_image()
+
+    def image_zoom(self, pos):
+        iv = self.iv
+        if iv["zoom"] > 1:
+            iv["zoom"], iv["off"] = 1.0, [0, 0]
+        else:
+            iv["zoom"] = 2.5
+            iv["off"] = [(self.W / 2 - pos[0]) * 1.5, (self.H / 2 - pos[1]) * 1.5]
+        iv["scaled"] = None
+        self.clamp_pan()
+        self.dirty = True
+
+    def clamp_pan(self):
+        iv = self.iv
+        if not iv["surf"]:
+            return
+        w, h = iv["surf"].get_size()
+        k = min(self.W / w, self.H / h) * iv["zoom"]
+        mx, my = max(0, (w * k - self.W) / 2), max(0, (h * k - self.H) / 2)
+        iv["off"] = [max(-mx, min(mx, iv["off"][0])), max(-my, min(my, iv["off"][1]))]
+
+    def close_image(self):
+        self.mode, self.iv = "browse", None
+        self.load(keep_scroll=True)
+
+    # -- text viewer
+
+    def open_text(self, path):
+        try:
+            with open(path, "rb") as f:
+                data = f.read(TEXT_MAX + 1)
+        except OSError as e:
+            self.say("CANNOT READ: " + (e.strerror or "").upper())
+            return
+        cut = len(data) > TEXT_MAX
+        txt = data[:TEXT_MAX].decode("utf-8", errors="replace").replace("\t", "    ")
+        self.mode = "text"
+        self.tv = {"path": path, "raw": txt.split("\n"), "cut": cut, "lines": [], "scroll": 0.0}
+        self.wrap_text()
+
+    def wrap_text(self):
+        tv = self.tv
+        f = self.font("mono", 14)
+        cw = max(1, f.size("M")[0])
+        n = max(10, int((self.W - 32 * self.s) / cw))
+        out = []
+        for line in tv["raw"][:40000]:
+            if not line:
+                out.append("")
+            while line:
+                out.append(line[:n])
+                line = line[n:]
+        if tv["cut"]:
+            out += ["", "[ only the first 512 KB is shown ]"]
+        tv["lines"] = out
+        tv["lh"] = f.get_linesize()
+        self.dirty = True
+
+    def close_text(self):
+        self.mode, self.tv = "browse", None
+        self.dirty = True
+
+    def edit_text(self):
+        term = shutil.which("foot")
+        ed = shutil.which("nano") or shutil.which("vi")
+        if term and ed:
+            spawn([term, "-T", "Edit " + os.path.basename(self.tv["path"]), ed, self.tv["path"]])
+            self.say("OPENING THE EDITOR")
+        else:
+            self.say("NO TEXT EDITOR INSTALLED")
+
+    # -- sound
+
+    def play(self, e):
+        self.stop_sound()
+        for cmd in (["pw-play", e.path], ["paplay", e.path]):
+            if shutil.which(cmd[0]):
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.PIPE)
+                except OSError:
+                    continue
+                self.player = {"proc": proc, "name": e.name, "t": time.monotonic()}
+                self.dirty = True
+                return
+        self.say("NO SOUND PLAYER (pw-play) INSTALLED")
+
+    def stop_sound(self):
+        if self.player:
+            try:
+                self.player["proc"].terminate()
+            except OSError:
+                pass
+            self.player = None
+            self.dirty = True
+
+    def poll_sound(self):
+        p = self.player
+        if p and p["proc"].poll() is not None:
+            if p["proc"].returncode not in (0, -15) and time.monotonic() - p["t"] < 2:
+                self.say("CANNOT PLAY " + p["name"].upper())
+            self.player = None
+            self.dirty = True
+
+    # -- selection
+
+    def start_select(self, path=None):
+        self.select_mode = True
+        if path and path not in self.sel:
+            self.sel.append(path)
+        self.dirty = True
+
+    def end_select(self):
+        self.select_mode, self.sel = False, []
+        self.dirty = True
+
+    def toggle(self, path):
+        if path in self.sel:
+            self.sel.remove(path)
+        else:
+            self.sel.append(path)
+        self.dirty = True
+
+    def select_all(self):
+        if len(self.sel) == len(self.entries):
+            self.sel = []
+        else:
+            self.sel = [e.path for e in self.entries]
+        self.dirty = True
+
+    def selected_entries(self):
+        by = {e.path: e for e in self.entries}
+        return [by[p] for p in self.sel if p in by]
+
+    # -- file actions
+
+    def run_job(self, op, paths, dest=None):
+        def done(job):
+            self.dirty = True
+        self.job = Job(op, paths, dest, done)
+        if self.args.screenshot:
+            return
+        self.job.start()
+        self.dirty = True
+
+    def poll_job(self):
+        j = self.job
+        if j and j.finished:
+            self.job = None
+            if j.errors:
+                self.confirm("SOME ITEMS FAILED", j.errors[:6] + (["…"] if len(j.errors) > 6 else []),
+                             [("OK", self.close_modal, TEXT)])
+            elif not j.cancel:
+                n = len(j.paths)
+                self.say({"copy": "COPIED", "move": "MOVED", "trash": "MOVED TO TRASH",
+                          "delete": "DELETED", "restore": "RESTORED", "empty": "TRASH EMPTIED"}[j.op]
+                         + (" %d ITEMS" % n if n > 1 else ""))
+            self.load(keep_scroll=True)
+        elif j:
+            self.dirty = True
+
+    def act_copy(self, move=False):
+        self.clip = ("move" if move else "copy", list(self.sel))
+        self.end_select()
+        self.say("OPEN A FOLDER, THEN PASTE")
+
+    def paste(self):
+        op, paths = self.clip
+        self.clip = None
+        paths = [p for p in paths if os.path.lexists(p)]
+        if paths:
+            self.run_job(op, paths, self.path)
+
+    def act_delete(self):
+        items = self.selected_entries()
+        if not items:
+            return
+        n = len(items)
+        what = items[0].name if n == 1 else "%d items" % n
+        if self.in_trash:
+            self.confirm("DELETE FOR GOOD?", [what, "They cannot be brought back."],
+                         [("DELETE", lambda: self.do_delete("delete", items), ALERT),
+                          ("CANCEL", self.close_modal, DIM)])
+        elif all(same_fs(e.path, HOME) for e in items) and not self.path.startswith(TRASH):
+            self.close_modal()
+            self.run_job("trash", [e.path for e in items])
+            self.end_select()
+        else:
+            where = "the SD card" if drive_of(self.path) else "this drive"
+            self.confirm("DELETE FOR GOOD?", [what, "Files on %s do not go to the Trash." % where],
+                         [("DELETE", lambda: self.do_delete("delete", items), ALERT),
+                          ("CANCEL", self.close_modal, DIM)])
+
+    def do_delete(self, op, items):
+        self.close_modal()
+        self.run_job(op, [e.path for e in items])
+        self.end_select()
+
+    def act_restore(self):
+        items = self.selected_entries()
+        self.run_job("restore", [e.path for e in items])
+        self.end_select()
+
+    def empty_trash(self):
+        try:
+            items = [os.path.join(TRASH_FILES, n) for n in os.listdir(TRASH_FILES)]
+        except OSError:
+            items = []
+        if not items:
+            self.say("THE TRASH IS EMPTY")
+            self.close_modal()
+            return
+        self.confirm("EMPTY THE TRASH?", ["%d item%s will be deleted for good." % (len(items), "s" * (len(items) != 1))],
+                     [("EMPTY TRASH", lambda: (self.close_modal(), self.run_job("empty", items)), ALERT),
+                      ("CANCEL", self.close_modal, DIM)])
+
+    def act_rename(self):
+        items = self.selected_entries()
+        if len(items) != 1:
+            return
+        e = items[0]
+        stem = len(e.name.rsplit(".", 1)[0]) if ("." in e.name[1:] and not e.is_dir) else len(e.name)
+        self.ask("RENAME", e.name, lambda name: self.do_rename(e, name), cursor=stem)
+
+    def do_rename(self, e, name):
+        if name == e.name:
+            return True
+        dst = os.path.join(os.path.dirname(e.path), name)
+        if os.path.lexists(dst):
+            self.say("THAT NAME IS ALREADY USED")
+            return False
+        try:
+            os.rename(e.path, dst)
+        except OSError as err:
+            self.say("CANNOT RENAME: " + (err.strerror or "").upper())
+            return False
+        self.end_select()
+        self.load(keep_scroll=True)
+        return True
+
+    def new_folder(self):
+        self.close_modal()
+        if not os.access(self.path, os.W_OK):
+            self.say("THIS FOLDER IS READ-ONLY")
+            return
+        self.ask("NEW FOLDER", unique_name(self.path, "New Folder", True), self.do_mkdir)
+
+    def do_mkdir(self, name):
+        dst = os.path.join(self.path, name)
+        if os.path.lexists(dst):
+            self.say("THAT NAME IS ALREADY USED")
+            return False
+        try:
+            os.mkdir(dst)
+        except OSError as err:
+            self.say("CANNOT MAKE IT: " + (err.strerror or "").upper())
+            return False
+        self.load(keep_scroll=True)
+        return True
+
+    def eject(self, mp):
+        self.close_modal()
+        if self.path == mp or self.path.startswith(mp + "/"):
+            self.go(HOME)
+        cmd = ["udiskie-umount", mp] if shutil.which("udiskie-umount") else ["umount", mp]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        self.places_cache = None
+        if r.returncode == 0:
+            self.say("SAFE TO REMOVE THE CARD")
+        else:
+            self.say("CANNOT EJECT: IN USE?")
+
+    def terminal_here(self):
+        self.close_modal()
+        term = shutil.which("foot")
+        if term and spawn([term, "--working-directory=" + self.path]):
+            self.say("OPENING TERMINAL")
+        else:
+            self.say("NO TERMINAL INSTALLED")
+
+    # -- dialogs
+
+    def close_modal(self):
+        if self.modal and self.modal.get("type") == "input":
+            keyboard(False)
+            self.pg.key.stop_text_input()
+        self.modal = None
+        self.dirty = True
+
+    def confirm(self, title, lines, buttons):
+        self.modal = {"type": "confirm", "title": title, "lines": lines, "buttons": buttons}
+        self.dirty = True
+
+    def ask(self, title, value, ok, cursor=None):
+        self.modal = {"type": "input", "title": title, "value": value, "ok": ok,
+                      "cursor": len(value) if cursor is None else cursor}
+        self.pg.key.start_text_input()
+        keyboard(True)
+        self.dirty = True
+
+    def input_ok(self):
+        m = self.modal
+        v = m["value"].strip()
+        if not v or v in (".", "..") or "/" in v:
+            self.say("NOT A VALID NAME")
+            return
+        if m["ok"](v):
+            self.close_modal()
+
+    def menu(self):
+        items = []
+        if self.in_trash:
+            items.append(("EMPTY TRASH", "trash", self.empty_trash, ALERT))
+        else:
+            items.append(("NEW FOLDER", "plus", self.new_folder, ACCENT))
+        items.append(("SELECT", "check", lambda: (self.close_modal(), self.start_select()), TEXT))
+        items.append(("VIEW: " + ("GRID" if self.cfg["view"] == "grid" else "LIST"), "places",
+                      lambda: self.set_cfg("view", "list" if self.cfg["view"] == "grid" else "grid"), TEXT))
+        items.append(("SORT BY " + self.cfg["sort"].upper(), "dots",
+                      lambda: self.set_cfg("sort", SORTS[(SORTS.index(self.cfg["sort"]) + 1) % len(SORTS)]),
+                      TEXT))
+        items.append(("HIDDEN FILES: " + ("SHOWN" if self.cfg["hidden"] else "HIDDEN"), "doc",
+                      lambda: self.set_cfg("hidden", not self.cfg["hidden"]), TEXT))
+        d = drive_of(self.path)
+        if d:
+            items.append(("EJECT " + d[0].upper(), "eject", lambda: self.eject(d[1]), WARN))
+        if not self.in_trash:
+            items.append(("OPEN TERMINAL HERE", "code", self.terminal_here, TEXT))
+        self.modal = {"type": "menu", "items": items}
+        self.dirty = True
+
+    def set_cfg(self, k, v):
+        self.cfg[k] = v
+        self.save_cfg()
+        self.modal = None
+        self.load(keep_scroll=(k == "view"))
+        if k != "hidden":
+            self.menu()                     # stay open: tap again to keep changing
+
+    def info(self):
+        items = self.selected_entries()
+        if len(items) != 1:
+            return
+        e = items[0]
+        rows = [("NAME", e.name), ("KIND", KIND_NAME.get(e.kind, "File") + (" (link)" if e.link else ""))]
+        if e.is_dir:
+            rows.append(("SIZE", "counting…"))
+        else:
+            rows.append(("SIZE", "%s (%s bytes)" % (human(e.size), format(e.size, ","))))
+        rows.append(("MODIFIED", datetime.datetime.fromtimestamp(e.mtime).strftime("%Y-%m-%d %H:%M")
+                     if e.mtime else "?"))
+        if e.origin:
+            rows.append(("FROM", e.origin))
+        else:
+            rows.append(("WHERE", os.path.dirname(e.path).replace(HOME, "~", 1)))
+        try:
+            rows.append(("ACCESS", stat.filemode(os.lstat(e.path).st_mode)))
+        except OSError:
+            pass
+        if e.kind == "image":
+            try:
+                from PIL import Image
+                rows.append(("PIXELS", "%d × %d" % Image.open(e.path).size))
+            except Exception:
+                pass
+        if e.link:
+            try:
+                rows.append(("POINTS TO", os.readlink(e.path)))
+            except OSError:
+                pass
+        m = {"type": "info", "title": "DETAILS", "rows": rows}
+        self.modal = m
+        self.dirty = True
+        if e.is_dir:
+            def count():
+                n = files = 0
+                for root, dirs, fs in os.walk(e.path):
+                    for f in fs:
+                        files += 1
+                        try:
+                            n += os.lstat(os.path.join(root, f)).st_size
+                        except OSError:
+                            pass
+                for i, (k, v) in enumerate(m["rows"]):
+                    if k == "SIZE":
+                        m["rows"][i] = ("SIZE", "%s in %d file%s" % (human(n), files, "s" * (files != 1)))
+                self.dirty = True
+            if self.args.screenshot:
+                count()
+            else:
+                threading.Thread(target=count, daemon=True).start()
+
+    # -- drawing
+
+    def draw(self):
+        self.hits = []
+        self.screen.fill(BG)
+        if self.mode == "image":
+            self.draw_image()
+        elif self.mode == "text":
+            self.draw_text_view()
+        else:
+            self.draw_browse()
+        if self.modal:
+            self.draw_modal()
+        if self.toast and time.monotonic() - self.toast_t < 2.5:
+            t = self.render(self.toast, "mono", 14, BG, 1)
+            r = t.get_rect().inflate(int(32 * self.s), int(20 * self.s))
+            r.midbottom = (self.W // 2, self.H - int(100 * self.s))
+            self.pg.draw.rect(self.screen, ACCENT, r)
+            self.screen.blit(t, t.get_rect(center=r.center))
+        self.pg.display.flip()
+        self.dirty = False
+
+    def bottom_bars(self):
+        """What sits at the bottom, top to bottom: [(kind, height)]."""
+        s, out = self.s, []
+        if self.player:
+            out.append(("player", int(60 * s)))
+        if self.job:
+            out.append(("job", int(72 * s)))
+        elif self.select_mode:
+            out.append(("select", int(78 * s)))
+        elif self.clip:
+            out.append(("clip", int(78 * s)))
+        return out
+
+    def draw_browse(self):
+        pg, s = self.pg, self.s
+        bars = self.bottom_bars()
+        bot = sum(h for _, h in bars)
+        x0 = self.side
+        self.r_list = pg.Rect(x0, self.hdr + self.crumb, self.W - x0, self.H - self.hdr - self.crumb - bot)
+        self.screen.set_clip(self.r_list)
+        if self.cfg["view"] == "grid":
+            self.draw_grid()
+        else:
+            self.draw_list()
+        self.screen.set_clip(None)
+        self.draw_header()
+        self.draw_crumbs()
+        y = self.H - bot
+        for kind, h in bars:
+            getattr(self, "draw_bar_" + kind)(pg.Rect(0, y, self.W, h))
+            y += h
+        if self.landscape:
+            self.draw_places(pg.Rect(0, self.hdr, self.side, self.H - self.hdr - bot), overlay=False)
+        elif self.drawer:
+            shade = pg.Surface((self.W, self.H), pg.SRCALPHA)
+            shade.fill((0, 0, 0, 160))
+            self.screen.blit(shade, (0, 0))
+            self.hit((0, 0, self.W, self.H), lambda: self.set_drawer(False), "drawer-bg")
+            self.draw_places(pg.Rect(0, 0, int(min(self.W * 0.82, 420 * s)), self.H), overlay=True)
+
+    def set_drawer(self, on):
+        self.drawer = on
+        self.dirty = True
+
+    def draw_header(self):
+        pg = self.pg
+        r = pg.Rect(0, 0, self.W, self.hdr)
+        pg.draw.rect(self.screen, PANEL, r)
+        self.draw_header_items()
+        pg.draw.line(self.screen, LINE, (0, r.bottom - 1), (r.right, r.bottom - 1))
+
+    def draw_header_items(self):
+        s, b = self.s, self.hdr
+        if self.select_mode:
+            self.button((0, 0, int(b * 1.5), b), "DONE", self.end_select, "hdr-done", ACCENT, border=None)
+            n = len(self.sel)
+            self.text("%d SELECTED" % n if n else "TAP TO SELECT", "mono", 15, TEXT,
+                      (self.W // 2, b // 2), "center", track=1)
+            self.button((self.W - int(b * 1.5), 0, int(b * 1.5), b),
+                        "NONE" if n and n == len(self.entries) else "ALL", self.select_all, "hdr-all",
+                        TEXT, border=None)
+            return
+        x = 0
+        can_back = bool(self.history) or self.path != "/"
+        self.button((x, 0, b, b), "", self.back, "hdr-back", TEXT if can_back else LINE,
+                    border=None, glyph="back", enabled=can_back)
+        x += b
+        if not self.landscape:
+            self.button((x, 0, b, b), "", lambda: self.set_drawer(True), "hdr-places", TEXT,
+                        border=None, glyph="places")
+            x += b
+        right = self.W - b
+        self.button((right, 0, b, b), "", self.menu, "hdr-menu", TEXT, border=None, glyph="dots")
+        title = self.fit(self.title(), "bold", 24, right - x - 16 * s, middle=True)
+        self.text(title, "bold", 24, TEXT, (x + int(8 * s), b // 2), "midleft")
+
+    def crumbs(self):
+        label, root = self.place_root(self.path)
+        out = [(label, root)]
+        rest = self.path[len(root):].strip("/") if self.path != root else ""
+        p = root.rstrip("/")
+        for part in [x for x in rest.split("/") if x]:
+            p = p + "/" + part
+            out.append((part, p))
+        return out
+
+    def draw_crumbs(self):
+        pg, s = self.pg, self.s
+        r = pg.Rect(self.side, self.hdr, self.W - self.side, self.crumb)
+        pg.draw.rect(self.screen, BG, r)
+        pg.draw.line(self.screen, LINE, (r.left, r.bottom - 1), (r.right, r.bottom - 1))
+        try:
+            du = shutil.disk_usage(self.path)
+            free = human(du.free) + " FREE"
+        except OSError:
+            free = ""
+        ft = self.render(free, "mono", 11, DIM, 1)
+        self.screen.blit(ft, ft.get_rect(midright=(r.right - int(12 * s), r.centery)))
+        avail = r.width - ft.get_width() - int(36 * s)
+        segs = self.crumbs()
+        sep = self.render(" › ", "sans", 15, DIM)
+        widths = [self.render(self.fit(n, "sans", 15, 220 * s), "sans", 15, TEXT).get_width() for n, _ in segs]
+        first = 0
+        while first < len(segs) - 1 and sum(widths[first:]) + sep.get_width() * (len(segs) - first) > avail:
+            first += 1
+        x = r.left + int(12 * s)
+        if first:
+            self.text("… ›", "sans", 15, DIM, (x, r.centery), "midleft")
+            x += self.render("… ›", "sans", 15, DIM).get_width() + int(4 * s)
+        for i in range(first, len(segs)):
+            name, p = segs[i]
+            last = i == len(segs) - 1
+            col = ACCENT if last else TEXT
+            t = self.render(self.fit(name, "sans", 15, 220 * s), "sans", 15, col)
+            tr = t.get_rect(midleft=(x, r.centery))
+            if self.pressed(("crumb", i)):
+                pg.draw.rect(self.screen, PANEL_HI, tr.inflate(int(10 * s), int(8 * s)))
+            self.screen.blit(t, tr)
+            if not last:
+                self.hit(tr.inflate(int(12 * s), r.height - tr.height), (lambda p=p: self.go(p)), ("crumb", i))
+                x = tr.right
+                self.screen.blit(sep, sep.get_rect(midleft=(x, r.centery)))
+                x += sep.get_width()
+
+    def subtitle(self, e):
+        if self.in_trash:
+            o = e.origin or ""
+            return "FROM " + (os.path.dirname(o).replace(HOME, "~", 1) if o else "?")
+        if e.is_dir:
+            return "FOLDER  ·  " + when(e.mtime, self.h24).upper()
+        return human(e.size) + "  ·  " + when(e.mtime, self.h24).upper()
+
+    def clamp_scroll(self):
+        maxs = max(0, self.content_h - self.r_list.height) if hasattr(self, "r_list") else 0
+        if self.scroll < 0 or self.scroll > maxs:
+            self.vel = 0
+        self.scroll = max(0.0, min(float(maxs), self.scroll))
+
+    def draw_empty(self):
+        r = self.r_list
+        if self.error:
+            self.glyph("close", 54 * self.s, ALERT, (r.centerx, r.centery - int(50 * self.s)))
+            self.text("CANNOT OPEN THIS FOLDER", "mono", 15, TEXT, (r.centerx, r.centery + int(10 * self.s)),
+                      "center", 1)
+            self.text(self.error, "sans", 16, DIM, (r.centerx, r.centery + int(40 * self.s)), "center")
+        else:
+            self.glyph("trash" if self.in_trash else "dir", 64 * self.s, LINE,
+                       (r.centerx, r.centery - int(40 * self.s)))
+            self.text("THE TRASH IS EMPTY" if self.in_trash else "EMPTY FOLDER", "mono", 15, DIM,
+                      (r.centerx, r.centery + int(20 * self.s)), "center", 1)
+
+    def item_hit(self, rect, e):
+        self.hit(rect, lambda: self.tap_item(e), ("item", e.path))
+
+    def tap_item(self, e):
+        if self.select_mode or self.in_trash:
+            if not self.select_mode:
+                self.start_select()
+            self.toggle(e.path)
+        else:
+            self.open_entry(e)
+
+    def entry_icon(self, e, box):
+        """Thumbnail for pictures, else the kind's drawing, centred in box."""
+        if e.kind == "image":
+            t = self.thumbs.request(e, 192)
+            if t is not None:
+                w, h = t.get_size()
+                k = min(box.width / w, box.height / h)
+                key = ("thumb", e.path, e.mtime, box.width, box.height)
+                surf = self.gcache.get(key)
+                if surf is None:
+                    surf = self.pg.transform.smoothscale(t, (max(1, int(w * k)), max(1, int(h * k))))
+                    self.gcache[key] = surf
+                r = surf.get_rect(center=box.center)
+                self.screen.blit(surf, r)
+                self.pg.draw.rect(self.screen, LINE, r, 1)
+                return
+        col = KIND_COLOR.get(e.kind, DIM)
+        self.glyph(e.kind if e.kind != "file" else "file", min(box.width, box.height) * 0.86, col, box.center)
+        if e.link:
+            self.glyph("back", min(box.width, box.height) * 0.3, TEXT,
+                       (box.left + box.width * 0.2, box.bottom - box.height * 0.18))
+
+    def draw_check(self, center, on):
+        r = int(13 * self.s)
+        if on:
+            self.pg.draw.circle(self.screen, ACCENT, center, r)
+            self.glyph("check", r * 1.6, BG, center)
+        else:
+            self.pg.draw.circle(self.screen, DIM, center, r, max(1, int(2 * self.s)))
+
+    def draw_list(self):
+        pg, s, r = self.pg, self.s, self.r_list
+        self.content_h = len(self.entries) * self.row
+        self.clamp_scroll()
+        if not self.entries:
+            self.draw_empty()
+            return
+        first = int(self.scroll // self.row)
+        y = r.top - int(self.scroll) + first * self.row
+        selecting = self.select_mode
+        for e in self.entries[first:first + r.height // self.row + 2]:
+            rr = pg.Rect(r.left, y, r.width, self.row)
+            on = e.path in self.sel
+            if on:
+                pg.draw.rect(self.screen, PANEL_HI, rr)
+            elif self.pressed(("item", e.path)):
+                pg.draw.rect(self.screen, PANEL, rr)
+            icon = pg.Rect(r.left + int(12 * s), y + int(10 * s), int(56 * s), self.row - int(20 * s))
+            self.entry_icon(e, icon)
+            tx = icon.right + int(14 * s)
+            right = r.right - int(16 * s)
+            if selecting:
+                self.draw_check((right - int(14 * s), rr.centery), on)
+                right -= int(40 * s)
+            elif e.is_dir:
+                chev = self.glyph_surface("back", 18 * s, LINE, flip=True)
+                self.screen.blit(chev, chev.get_rect(center=(right - int(6 * s), rr.centery)))
+                right -= int(26 * s)
+            name = self.fit(e.name, "sans", 19, right - tx, middle=True)
+            self.text(name, "sans", 19, TEXT, (tx, y + int(14 * s)))
+            self.text(self.subtitle(e), "mono", 11, DIM, (tx, y + int(46 * s)), track=1)
+            pg.draw.line(self.screen, (22, 27, 33), (tx, rr.bottom - 1), (r.right, rr.bottom - 1))
+            self.item_hit(rr.clip(r), e)
+            y += self.row
+
+    def draw_grid(self):
+        pg, s, r = self.pg, self.s, self.r_list
+        cols = self.cols
+        cw = r.width / cols
+        ch = int(cw * 1.12)
+        rows = (len(self.entries) + cols - 1) // cols
+        self.content_h = rows * ch + int(8 * s)
+        self.clamp_scroll()
+        if not self.entries:
+            self.draw_empty()
+            return
+        first_row = int(self.scroll // ch)
+        for i in range(first_row * cols, min(len(self.entries), (first_row + r.height // ch + 2) * cols)):
+            e = self.entries[i]
+            cx = r.left + (i % cols) * cw
+            cy = r.top + int(8 * s) + (i // cols) * ch - int(self.scroll)
+            cell = pg.Rect(int(cx), cy, int(cw), ch)
+            on = e.path in self.sel
+            if on:
+                pg.draw.rect(self.screen, PANEL_HI, cell.inflate(-int(6 * s), -int(6 * s)))
+            elif self.pressed(("item", e.path)):
+                pg.draw.rect(self.screen, PANEL, cell.inflate(-int(6 * s), -int(6 * s)))
+            box = pg.Rect(0, 0, int(cw * 0.70), int(cw * 0.62))
+            box.midtop = (cell.centerx, cell.top + int(10 * s))
+            self.entry_icon(e, box)
+            name = self.fit(e.name, "sans", 15, cw - 14 * s, middle=True)
+            self.text(name, "sans", 15, TEXT, (cell.centerx, box.bottom + int(8 * s)), "midtop")
+            sub = "FOLDER" if e.is_dir else human(e.size)
+            self.text(sub, "mono", 10, DIM, (cell.centerx, box.bottom + int(32 * s)), "midtop", 1)
+            if self.select_mode:
+                self.draw_check((cell.right - int(22 * s), cell.top + int(22 * s)), on)
+            self.item_hit(cell.clip(r), e)
+
+    def draw_places(self, r, overlay):
+        pg, s = self.pg, self.s
+        pg.draw.rect(self.screen, PANEL, r)
+        pg.draw.line(self.screen, LINE, (r.right - 1, r.top), (r.right - 1, r.bottom))
+        self.hit(r, None, "places-bg")
+        y = r.top
+        if overlay:
+            hr = pg.Rect(r.left, r.top, r.width, self.hdr)
+            self.text("PLACES", "mono", 15, DIM, (r.left + int(20 * s), hr.centery), "midleft", 2)
+            self.button((r.right - self.hdr, 0, self.hdr, self.hdr), "", lambda: self.set_drawer(False),
+                        "drawer-close", TEXT, border=None, glyph="close")
+            pg.draw.line(self.screen, LINE, (r.left, hr.bottom - 1), (r.right, hr.bottom - 1))
+            y = hr.bottom
+        rowh = int((64 if overlay else 54) * s)
+        places = self.places()
+        cur = max((p for _, p, _, _ in places
+                   if self.path == p or self.path.startswith(p.rstrip("/") + "/")), key=len, default="/")
+        for label, p, icon, dev in places:
+            rr = pg.Rect(r.left, y, r.width - 1, rowh)
+            here = p == cur
+            if here:
+                pg.draw.rect(self.screen, PANEL_HI, rr)
+                pg.draw.rect(self.screen, ACCENT, (rr.left, rr.top, int(4 * s), rr.height))
+            elif self.pressed(("place", p)):
+                pg.draw.rect(self.screen, PANEL_HI, rr)
+            col = ACCENT if here else TEXT
+            self.glyph(icon, 30 * s, col if icon != "sd" else WARN, (rr.left + int(34 * s), rr.centery))
+            tx = rr.left + int(62 * s)
+            endx = rr.right - (int(52 * s) if dev else int(12 * s))
+            if dev:
+                try:
+                    du = shutil.disk_usage(p)
+                    sub = "%s free of %s" % (human(du.free), human(du.total))
+                except OSError:
+                    sub = ""
+                self.text(self.fit(label, "sans", 18, endx - tx), "sans", 18, col, (tx, rr.top + int(8 * s)))
+                self.text(sub.upper(), "mono", 10, DIM, (tx, rr.top + int(34 * s)), track=1)
+                er = pg.Rect(rr.right - int(52 * s), rr.top, int(52 * s), rr.height)
+                self.button(er, "", (lambda mp=p: self.eject(mp)), ("eject", p), WARN, border=None,
+                            fill=PANEL_HI if here else PANEL, glyph="eject")
+            else:
+                self.text(self.fit(label, "sans", 18, endx - tx), "sans", 18, col, (tx, rr.centery), "midleft")
+            self.hit(pg.Rect(rr.left, rr.top, endx - rr.left, rr.height), (lambda p=p: self.go(p)), ("place", p))
+            y += rowh
+        if overlay:
+            self.text("HOLD A FILE TO SELECT IT", "mono", 10, LINE, (r.centerx, r.bottom - int(20 * s)),
+                      "center", 1)
+
+    def bar_bg(self, r):
+        self.pg.draw.rect(self.screen, PANEL, r)
+        self.pg.draw.line(self.screen, LINE, r.topleft, r.topright)
+
+    def draw_bar_select(self, r):
+        self.bar_bg(r)
+        n = len(self.sel)
+        if self.in_trash:
+            acts = [("RESTORE", "back", self.act_restore, ACCENT, n > 0),
+                    ("DELETE", "trash", self.act_delete, ALERT, n > 0)]
+        else:
+            acts = [("COPY", "doc", self.act_copy, TEXT, n > 0),
+                    ("MOVE", "download", lambda: self.act_copy(True), TEXT, n > 0),
+                    ("RENAME", "code", self.act_rename, TEXT, n == 1),
+                    ("INFO", "dots", self.info, TEXT, n == 1),
+                    ("DELETE", "trash", self.act_delete, ALERT, n > 0)]
+        w = r.width / len(acts)
+        for i, (label, g, cb, col, en) in enumerate(acts):
+            br = self.pg.Rect(int(r.left + i * w), r.top + 1, int(w), r.height - 1)
+            key = "act:" + label
+            if self.pressed(key) and en:
+                self.pg.draw.rect(self.screen, PANEL_HI, br)
+            c = col if en else LINE
+            self.glyph(g, 26 * self.s, c, (br.centerx, br.top + int(28 * self.s)))
+            self.text(label, "mono", 11, c, (br.centerx, br.top + int(54 * self.s)), "midtop", 1)
+            if en:
+                self.hit(br, cb, key)
+
+    def draw_bar_clip(self, r):
+        s = self.s
+        self.bar_bg(r)
+        op, paths = self.clip
+        n = len(paths)
+        what = os.path.basename(paths[0]) if n == 1 else "%d ITEMS" % n
+        self.text(("COPY " if op == "copy" else "MOVE ") + self.fit(what.upper(), "mono", 12, r.width * 0.45),
+                  "mono", 12, DIM, (r.left + int(16 * s), r.centery), "midleft", 1)
+        ok = os.access(self.path, os.W_OK) and not self.in_trash
+        bw = int(140 * s)
+        self.button((r.right - bw - int(12 * s), r.top + int(12 * s), bw, r.height - int(24 * s)),
+                    "PASTE HERE", self.paste, "paste", ACCENT, border=ACCENT if ok else LINE, enabled=ok)
+        self.button((r.right - 2 * bw - int(22 * s), r.top + int(12 * s), int(bw * 0.8), r.height - int(24 * s)),
+                    "CANCEL", lambda: setattr(self, "clip", None), "clip-cancel", DIM)
+
+    def draw_bar_job(self, r):
+        s, j = self.s, self.job
+        self.bar_bg(r)
+        self.text(self.fit(j.label, "mono", 12, r.width - 150 * s), "mono", 12, TEXT,
+                  (r.left + int(16 * s), r.top + int(14 * s)), track=1)
+        pr = self.pg.Rect(r.left + int(16 * s), r.top + int(42 * s), r.width - int(160 * s), int(10 * s))
+        self.pg.draw.rect(self.screen, LINE, pr)
+        self.pg.draw.rect(self.screen, ACCENT, (pr.left, pr.top, int(pr.width * j.fraction), pr.height))
+        if j.op in ("copy", "move"):
+            self.button((r.right - int(124 * s), r.top + int(12 * s), int(110 * s), r.height - int(24 * s)),
+                        "CANCEL", lambda: setattr(j, "cancel", True), "job-cancel", WARN)
+
+    def draw_bar_player(self, r):
+        s = self.s
+        self.bar_bg(r)
+        t = time.monotonic() - self.player["t"]
+        self.glyph("music", 26 * s, KIND_COLOR["audio"], (r.left + int(30 * s), r.centery))
+        self.text(self.fit(self.player["name"], "sans", 17, r.width - 230 * s), "sans", 17, TEXT,
+                  (r.left + int(56 * s), r.top + int(8 * s)))
+        self.text("PLAYING  %d:%02d" % (t // 60, t % 60), "mono", 10, DIM,
+                  (r.left + int(56 * s), r.top + int(34 * s)), track=1)
+        self.button((r.right - int(110 * s), r.top + int(8 * s), int(96 * s), r.height - int(16 * s)),
+                    "STOP", self.stop_sound, "stop", TEXT, glyph="stop")
+
+    def draw_image(self):
+        pg, s, iv = self.pg, self.s, self.iv
+        self.hit((0, 0, self.W, self.H), None, "image-bg")
+        surf = iv["surf"]
+        if surf is None:
+            msg = iv["err"] or "LOADING…"
+            self.text(msg.upper(), "mono", 14, DIM if not iv["err"] else ALERT,
+                      (self.W // 2, self.H // 2), "center", 1)
+        else:
+            w, h = surf.get_size()
+            k = min(self.W / w, self.H / h) * iv["zoom"]
+            size = (max(1, int(w * k)), max(1, int(h * k)))
+            if iv["scaled"] is None or iv["scaled"].get_size() != size:
+                iv["scaled"] = pg.transform.smoothscale(surf, size) if k < 1.5 else pg.transform.scale(surf, size)
+            r = iv["scaled"].get_rect(center=(self.W // 2 + iv["off"][0], self.H // 2 + iv["off"][1]))
+            self.screen.blit(iv["scaled"], r)
+        if not iv["bars"]:
+            return
+        b = self.hdr
+        top = pg.Surface((self.W, b), pg.SRCALPHA)
+        top.fill((9, 11, 14, 200))
+        self.screen.blit(top, (0, 0))
+        self.button((0, 0, b, b), "", self.close_image, "iv-back", TEXT, border=None, fill="none", glyph="back")
+        n = len(iv["paths"])
+        name = os.path.basename(iv["paths"][iv["i"]])
+        self.text(self.fit(name, "bold", 20, self.W - 2 * b - 90 * s, middle=True), "bold", 20, TEXT,
+                  (b, b // 2), "midleft")
+        self.text("%d / %d" % (iv["i"] + 1, n), "mono", 12, DIM, (self.W - int(16 * s), b // 2), "midright", 1)
+        bh = int(76 * s)
+        bot = pg.Surface((self.W, bh), pg.SRCALPHA)
+        bot.fill((9, 11, 14, 200))
+        self.screen.blit(bot, (0, self.H - bh))
+        acts = [("PREV", "back", lambda: self.image_step(-1), n > 1),
+                ("ZOOM", "plus", lambda: self.image_zoom((self.W // 2, self.H // 2)), surf is not None),
+                ("INFO", "dots", self.image_info, True),
+                ("DELETE", "trash", self.image_delete, True),
+                ("NEXT", "back", lambda: self.image_step(1), n > 1)]
+        w = self.W / len(acts)
+        for i, (label, g, cb, en) in enumerate(acts):
+            br = pg.Rect(int(i * w), self.H - bh, int(w), bh)
+            c = (ALERT if label == "DELETE" else TEXT) if en else LINE
+            if self.pressed("iv:" + label) and en:
+                pg.draw.rect(self.screen, PANEL_HI, br)
+            if label == "NEXT":
+                img = self.glyph_surface("back", 24 * s, c, flip=True)
+                self.screen.blit(img, img.get_rect(center=(br.centerx, br.top + int(26 * s))))
+            else:
+                self.glyph(g, 24 * s, c, (br.centerx, br.top + int(26 * s)))
+            self.text(label, "mono", 11, c, (br.centerx, br.top + int(48 * s)), "midtop", 1)
+            if en:
+                self.hit(br, cb, "iv:" + label)
+
+    def glyph_surface(self, kind, px, color, flip=False):
+        self.glyph(kind, px, color, (-1000, -1000))
+        surf = self.gcache[(kind, max(8, int(px)), color)]
+        if flip:
+            key = ("flip", kind, max(8, int(px)), color)
+            if key not in self.gcache:
+                self.gcache[key] = self.pg.transform.flip(surf, True, False)
+            surf = self.gcache[key]
+        return surf
+
+    def image_entry(self):
+        p = self.iv["paths"][self.iv["i"]]
+        return next((e for e in self.entries if e.path == p), None) or Entry(p)
+
+    def image_info(self):
+        e = self.image_entry()
+        self.sel = [e.path]
+        if e.path not in {x.path for x in self.entries}:
+            self.entries.append(e)
+        self.info()
+        self.sel = []
+
+    def image_delete(self):
+        iv = self.iv
+        p = iv["paths"][iv["i"]]
+        e = self.image_entry()
+
+        def gone():
+            iv["paths"].pop(iv["i"])
+            if not iv["paths"]:
+                self.close_image()
+            else:
+                iv["i"] %= len(iv["paths"])
+                self.load_image()
+
+        def do(op):
+            self.close_modal()
+            try:
+                trash_put(p) if op == "trash" else remove(p)
+            except OSError as err:
+                self.say("CANNOT DELETE: " + (err.strerror or "").upper())
+                return
+            self.say("MOVED TO TRASH" if op == "trash" else "DELETED")
+            gone()
+        if same_fs(p, HOME):
+            self.confirm("MOVE TO TRASH?", [e.name], [("MOVE TO TRASH", lambda: do("trash"), ALERT),
+                                                     ("CANCEL", self.close_modal, DIM)])
+        else:
+            self.confirm("DELETE FOR GOOD?", [e.name, "Files on the SD card do not go to the Trash."],
+                         [("DELETE", lambda: do("delete"), ALERT), ("CANCEL", self.close_modal, DIM)])
+
+    def draw_text_view(self):
+        pg, s, tv = self.pg, self.s, self.tv
+        b = self.hdr
+        area = pg.Rect(0, b, self.W, self.H - b)
+        self.r_list = area
+        lh = tv["lh"]
+        self.content_h = len(tv["lines"]) * lh + int(24 * s)
+        maxs = max(0, self.content_h - area.height)
+        tv["scroll"] = max(0.0, min(float(maxs), tv["scroll"]))
+        self.hit(area, None, "text-area")
+        first = int(tv["scroll"] // lh)
+        y = area.top + int(12 * s) - int(tv["scroll"]) + first * lh
+        f = self.font("mono", 14)
+        self.screen.set_clip(area)
+        for line in tv["lines"][first:first + area.height // lh + 2]:
+            if line:
+                self.screen.blit(f.render(line, True, TEXT), (int(16 * s), y))
+            y += lh
+        self.screen.set_clip(None)
+        if maxs:
+            th = max(int(30 * s), int(area.height * area.height / self.content_h))
+            ty = area.top + int((area.height - th) * tv["scroll"] / maxs)
+            pg.draw.rect(self.screen, LINE, (self.W - int(5 * s), ty, int(4 * s), th))
+        pg.draw.rect(self.screen, PANEL, (0, 0, self.W, b))
+        pg.draw.line(self.screen, LINE, (0, b - 1), (self.W, b - 1))
+        self.button((0, 0, b, b), "", self.close_text, "tv-back", TEXT, border=None, glyph="back")
+        ew = int(100 * s)
+        can_edit = os.access(tv["path"], os.W_OK)
+        self.button((self.W - ew - int(10 * s), int(12 * s), ew, b - int(24 * s)), "EDIT", self.edit_text,
+                    "tv-edit", ACCENT if can_edit else DIM, border=ACCENT if can_edit else LINE)
+        self.text(self.fit(os.path.basename(tv["path"]), "bold", 20, self.W - b - ew - 40 * s, middle=True),
+                  "bold", 20, TEXT, (b, b // 2), "midleft")
+
+    def draw_modal(self):
+        pg, s, m = self.pg, self.s, self.modal
+        shade = pg.Surface((self.W, self.H), pg.SRCALPHA)
+        shade.fill((0, 0, 0, 170))
+        self.screen.blit(shade, (0, 0))
+        bw = int(min(self.W - 40 * s, 460 * s))
+        t = m["type"]
+        closer = None if t == "input" else self.close_modal
+        self.hit((0, 0, self.W, self.H), closer, "modal-bg")
+        if t == "menu":
+            bh, gap = int(62 * s), int(8 * s)
+            h = len(m["items"]) * (bh + gap) + int(20 * s)
+            box = pg.Rect(self.W - bw - int(10 * s), self.hdr, bw, h)
+            if box.bottom > self.H:
+                box.bottom = self.H - int(10 * s)
+            self.panel(box)
+            y = box.top + int(12 * s)
+            for label, g, cb, col in m["items"]:
+                br = pg.Rect(box.left + int(12 * s), y, bw - int(24 * s), bh)
+                key = "menu:" + label
+                pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else BG, br)
+                pg.draw.rect(self.screen, LINE, br, 1)
+                self.glyph(g, 24 * s, col, (br.left + int(30 * s), br.centery))
+                self.text(label, "mono", 14, col, (br.left + int(58 * s), br.centery), "midleft", 1)
+                self.hit(br, cb, key)
+                y += bh + gap
+            return
+        if t == "info":
+            rows = m["rows"]
+            lh = int(54 * s)
+            h = int(70 * s) + len(rows) * lh + int(86 * s)
+            box = pg.Rect(0, 0, bw, h)
+            box.center = (self.W // 2, self.H // 2)
+            self.panel(box)
+            self.text(m["title"], "mono", 15, DIM, (box.centerx, box.top + int(34 * s)), "center", 2)
+            y = box.top + int(66 * s)
+            for k, v in rows:
+                self.text(k, "mono", 10, DIM, (box.left + int(20 * s), y), track=1)
+                self.text(self.fit(str(v), "sans", 18, bw - 40 * s, middle=True), "sans", 18, TEXT,
+                          (box.left + int(20 * s), y + int(16 * s)))
+                y += lh
+            self.button((box.left + int(16 * s), box.bottom - int(76 * s), bw - int(32 * s), int(60 * s)),
+                        "CLOSE", self.close_modal, "info-close", TEXT)
+            return
+        if t == "confirm":
+            lines = m["lines"]
+            bh, gap = int(62 * s), int(10 * s)
+            h = int(70 * s) + len(lines) * int(28 * s) + int(16 * s) + len(m["buttons"]) * (bh + gap) + int(8 * s)
+            box = pg.Rect(0, 0, bw, h)
+            box.center = (self.W // 2, self.H // 2)
+            self.panel(box)
+            self.text(m["title"], "bold", 22, TEXT, (box.centerx, box.top + int(36 * s)), "center")
+            y = box.top + int(66 * s)
+            for line in lines:
+                self.text(self.fit(line, "sans", 17, bw - 40 * s, middle=True), "sans", 17, DIM,
+                          (box.centerx, y), "midtop")
+                y += int(28 * s)
+            y += int(16 * s)
+            for label, cb, col in m["buttons"]:
+                br = pg.Rect(box.left + int(16 * s), y, bw - int(32 * s), bh)
+                key = "confirm:" + label
+                pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else BG, br)
+                pg.draw.rect(self.screen, col, br, 1)
+                self.text(label, "mono", 15, col, br.center, "center", 2)
+                self.hit(br, cb, key)
+                y += bh + gap
+            return
+        if t == "input":
+            box = pg.Rect(0, 0, bw, int(230 * s))
+            box.midtop = (self.W // 2, int(40 * s))      # above the on-screen keyboard
+            self.panel(box)
+            self.text(m["title"], "mono", 15, DIM, (box.centerx, box.top + int(32 * s)), "center", 2)
+            fr = pg.Rect(box.left + int(16 * s), box.top + int(60 * s), bw - int(32 * s), int(60 * s))
+            pg.draw.rect(self.screen, BG, fr)
+            pg.draw.rect(self.screen, ACCENT, fr, 1)
+            f = self.font("sans", 20)
+            v, c = m["value"], m["cursor"]
+            avail = fr.width - int(64 * s)
+            # scroll the field so the cursor stays visible
+            start = 0
+            while start < c and f.size(v[start:c])[0] > avail:
+                start += 1
+            shown = v[start:]
+            tx = fr.left + int(12 * s)
+            self.screen.blit(f.render(self.fit(shown, "sans", 20, avail) if f.size(shown)[0] > avail else shown,
+                                      True, TEXT), (tx, fr.centery - f.get_height() // 2))
+            if int(time.monotonic() * 2) % 2 == 0 or self.args.screenshot:
+                cx = tx + f.size(v[start:c])[0]
+                pg.draw.line(self.screen, ACCENT, (cx, fr.top + int(12 * s)), (cx, fr.bottom - int(12 * s)),
+                             max(2, int(2 * s)))
+            self.hit(pg.Rect(fr.left, fr.top, fr.width - int(50 * s), fr.height), self.cursor_end, "field")
+            self.button((fr.right - int(50 * s), fr.top, int(50 * s), fr.height), "",
+                        self.clear_field, "field-clear", DIM, border=None, fill=BG, glyph="close")
+            bwid = (bw - int(44 * s)) // 2
+            y = fr.bottom + int(20 * s)
+            self.button((box.left + int(16 * s), y, bwid, int(58 * s)), "CANCEL", self.close_modal, "in-cancel", DIM)
+            self.button((box.right - int(16 * s) - bwid, y, bwid, int(58 * s)), "OK", self.input_ok, "in-ok",
+                        ACCENT, border=ACCENT)
+
+    def cursor_end(self):
+        self.modal["cursor"] = len(self.modal["value"])
+        self.dirty = True
+
+    def clear_field(self):
+        self.modal["value"], self.modal["cursor"] = "", 0
+        self.dirty = True
+
+    def panel(self, r):
+        pg = self.pg
+        pg.draw.rect(self.screen, PANEL, r)
+        pg.draw.rect(self.screen, LINE, r, 1)
+        n = int(9 * self.s)
+        x0, y0, x1, y1 = r.left, r.top, r.right - 1, r.bottom - 1
+        for x, y, dx, dy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+            pg.draw.line(self.screen, DIM, (x, y), (x + dx * n, y), 2)
+            pg.draw.line(self.screen, DIM, (x, y), (x, y + dy * n), 2)
+
+    # -- input
+
+    def get_scroll(self):
+        return self.tv["scroll"] if self.mode == "text" else self.scroll
+
+    def set_scroll(self, v):
+        if self.mode == "text":
+            self.tv["scroll"] = v
+        else:
+            self.scroll = v
+            self.clamp_scroll()
+
+    def down(self, pos):
+        h = next((x for x in reversed(self.hits) if x[0].collidepoint(pos)), None)
+        scrollable = (not self.modal and not self.drawer and self.mode in ("browse", "text")
+                      and hasattr(self, "r_list") and self.r_list.collidepoint(pos))
+        self.press = {"pos": pos, "t": time.monotonic(), "hit": h, "key": h[2] if h else None,
+                      "moved": False, "long": False, "scroll": scrollable, "s0": self.get_scroll(),
+                      "trail": [(time.monotonic(), pos)], "off0": list(self.iv["off"]) if self.iv else None}
+        self.vel = 0.0
+        self.dirty = True
+
+    def move(self, pos):
+        p = self.press
+        if not p or p["long"]:
+            return
+        dx, dy = pos[0] - p["pos"][0], pos[1] - p["pos"][1]
+        if not p["moved"] and abs(dx) + abs(dy) > 14 * self.s:
+            p["moved"] = True
+            p["horiz"] = abs(dx) > abs(dy)
+        if not p["moved"]:
+            return
+        p["trail"] = (p["trail"] + [(time.monotonic(), pos)])[-6:]
+        if p["scroll"] and not p.get("horiz"):
+            self.set_scroll(p["s0"] - dy)
+            self.dirty = True
+        elif self.mode == "image" and self.iv["zoom"] > 1 and p["off0"]:
+            self.iv["off"] = [p["off0"][0] + dx, p["off0"][1] + dy]
+            self.clamp_pan()
+            self.dirty = True
+
+    def up(self, pos):
+        p, self.press = self.press, None
+        self.dirty = True
+        if not p or p["long"]:
+            return
+        dx, dy = pos[0] - p["pos"][0], pos[1] - p["pos"][1]
+        if p["moved"]:
+            if self.mode == "image" and self.iv["zoom"] <= 1 and not self.modal:
+                if abs(dx) > 70 * self.s and abs(dx) > abs(dy):
+                    self.image_step(-1 if dx > 0 else 1)
+                elif dy > 140 * self.s and dy > 2 * abs(dx):
+                    self.close_image()
+            elif self.mode == "text" and dx > 110 * self.s and abs(dx) > 2 * abs(dy) and not self.modal:
+                self.close_text()
+            elif self.mode == "browse" and p["scroll"] and p.get("horiz") and dx > 110 * self.s \
+                    and abs(dx) > 2 * abs(dy):
+                self.back()                          # swipe right = back
+            elif p["scroll"] and not p.get("horiz"):
+                tr = p["trail"]
+                dt = tr[-1][0] - tr[0][0]
+                if dt > 0 and time.monotonic() - tr[-1][0] < 0.08:
+                    self.vel = -(tr[-1][1][1] - tr[0][1][1]) / dt
+            return
+        now = time.monotonic()
+        if self.mode == "image" and not self.modal:
+            lt, lp = self.last_tap
+            if now - lt < 0.35 and abs(lp[0] - pos[0]) + abs(lp[1] - pos[1]) < 60 * self.s:
+                self.last_tap = (0, (0, 0))
+                self.iv["bars"] = not self.iv["bars"]        # undo the first tap's toggle
+                self.image_zoom(pos)
+                return
+            self.last_tap = (now, pos)
+            if p["hit"] and p["hit"][2] == "image-bg":
+                self.iv["bars"] = not self.iv["bars"]
+                return
+        if p["hit"] and p["hit"][1] and p["hit"][0].collidepoint(pos):
+            p["hit"][1]()
+
+    def check_long_press(self):
+        p = self.press
+        if not p or p["moved"] or p["long"] or self.modal or self.mode != "browse":
+            return
+        if time.monotonic() - p["t"] < LONG_PRESS:
+            return
+        k = p["key"]
+        if isinstance(k, tuple) and k[0] == "item":
+            p["long"] = True
+            if not self.select_mode:
+                self.start_select(k[1])
+            elif k[1] not in self.sel:
+                self.toggle(k[1])
+            self.dirty = True
+
+    def key(self, ev):
+        pg = self.pg
+        m = self.modal
+        if m and m["type"] == "input":
+            v, c = m["value"], m["cursor"]
+            if ev.key == pg.K_BACKSPACE and c > 0:
+                m["value"], m["cursor"] = v[:c - 1] + v[c:], c - 1
+            elif ev.key == pg.K_DELETE:
+                m["value"] = v[:c] + v[c + 1:]
+            elif ev.key == pg.K_LEFT:
+                m["cursor"] = max(0, c - 1)
+            elif ev.key == pg.K_RIGHT:
+                m["cursor"] = min(len(v), c + 1)
+            elif ev.key == pg.K_HOME:
+                m["cursor"] = 0
+            elif ev.key == pg.K_END:
+                m["cursor"] = len(v)
+            elif ev.key in (pg.K_RETURN, pg.K_KP_ENTER):
+                self.input_ok()
+            elif ev.key == pg.K_ESCAPE:
+                self.close_modal()
+            self.dirty = True
+            return
+        if ev.key in (pg.K_ESCAPE, pg.K_BACKSPACE, pg.K_AC_BACK):
+            if m:
+                self.close_modal()
+            elif self.drawer:
+                self.set_drawer(False)
+            elif self.mode == "image":
+                self.close_image()
+            elif self.mode == "text":
+                self.close_text()
+            else:
+                self.back()
+        elif self.mode == "image" and ev.key in (pg.K_LEFT, pg.K_RIGHT):
+            self.image_step(-1 if ev.key == pg.K_LEFT else 1)
+
+    def handle(self, ev):
+        pg = self.pg
+        if ev.type == pg.QUIT:
+            self.running = False
+        elif ev.type in (pg.VIDEORESIZE, getattr(pg, "WINDOWSIZECHANGED", -1)):
+            self.screen = pg.display.get_surface()
+            self.layout()
+        elif ev.type == getattr(pg, "WINDOWFOCUSLOST", -1):
+            self.press = None
+        elif ev.type == getattr(pg, "WINDOWFOCUSGAINED", -1):
+            self.h24 = clock24()
+            self.places_cache = None
+            self.dirty = True
+        elif ev.type == pg.FINGERDOWN:
+            self.down((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.FINGERMOTION:
+            self.move((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.FINGERUP:
+            self.up((ev.x * self.W, ev.y * self.H))
+        elif ev.type == pg.MOUSEBUTTONDOWN and ev.button == 1 and not getattr(ev, "touch", False):
+            self.down(ev.pos)
+        elif ev.type == pg.MOUSEMOTION and ev.buttons[0] and not getattr(ev, "touch", False):
+            self.move(ev.pos)
+        elif ev.type == pg.MOUSEBUTTONUP and ev.button == 1 and not getattr(ev, "touch", False):
+            self.up(ev.pos)
+        elif ev.type == pg.MOUSEWHEEL and self.mode in ("browse", "text"):
+            self.set_scroll(self.get_scroll() - ev.y * 60 * self.s)
+            self.dirty = True
+        elif ev.type == pg.TEXTINPUT and self.modal and self.modal["type"] == "input":
+            m = self.modal
+            t = ev.text.replace("/", "")
+            m["value"] = m["value"][:m["cursor"]] + t + m["value"][m["cursor"]:]
+            m["cursor"] += len(t)
+            self.dirty = True
+        elif ev.type == pg.KEYDOWN:
+            self.key(ev)
+
+    def run(self):
+        pg = self.pg
+        self.running = True
+        self.draw()
+        # full screen in sway, like the home screen and the other apps
+        for _ in range(30):
+            if re.search(r'"pid": %d\b' % os.getpid(), swaymsg("-t", "get_tree")):
+                swaymsg("[pid=%d] fullscreen enable" % os.getpid())
+                break
+            time.sleep(0.1)
+        last = time.monotonic()
+        t_check = 0
+        try:
+            while self.running:
+                busy = self.vel or self.job or self.player or (self.press and not self.press["moved"]) \
+                    or (self.modal and self.modal["type"] == "input")
+                ev = pg.event.wait(16 if self.vel else (100 if busy else 500))
+                for e in ([ev] if ev.type != pg.NOEVENT else []) + pg.event.get():
+                    self.handle(e)
+                now = time.monotonic()
+                dt, last = min(0.1, now - last), now
+                if self.vel and not self.press:
+                    self.set_scroll(self.get_scroll() + self.vel * dt)
+                    self.vel *= 0.93 ** (dt * 60)
+                    if abs(self.vel) < 30:
+                        self.vel = 0.0
+                    self.dirty = True
+                self.check_long_press()
+                self.poll_job()
+                self.poll_sound()
+                if self.player:
+                    self.dirty = True
+                if self.modal and self.modal["type"] == "input":
+                    self.dirty = True                    # blinking cursor
+                if now - t_check > 2 and self.mode == "browse" and not self.job:
+                    t_check = now
+                    self.check_changes()
+                    old = self.places_cache
+                    self.places_cache = None
+                    if old != self.places():
+                        self.dirty = True
+                if self.toast and now - self.toast_t > 2.5:
+                    self.toast = None
+                    self.dirty = True
+                if self.dirty:
+                    self.draw()
+        finally:
+            self.stop_sound()
+            if self.modal and self.modal["type"] == "input":
+                keyboard(False)
+
+
+def target_from_arg(a):
+    if not a:
+        return HOME, None
+    if a.startswith("file://"):
+        a = urllib.parse.unquote(urllib.parse.urlparse(a).path)
+    a = os.path.abspath(os.path.expanduser(a))
+    if os.path.isdir(a):
+        return a, None
+    if os.path.exists(a):
+        return os.path.dirname(a), a
+    return HOME, None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Files: touch file manager")
+    ap.add_argument("target", nargs="?", help="folder or file to open")
+    ap.add_argument("--screenshot", metavar="PNG")
+    ap.add_argument("--size", default="600x1024")
+    ap.add_argument("--state", default="list")
+    a = ap.parse_args()
+    try:
+        import pygame
+        del pygame
+    except ImportError:
+        sys.exit("n564-files: needs python3-pygame (sudo apt install python3-pygame)")
+    app = Files(a)
+    folder, file = target_from_arg(a.target)
+    app.path = folder
+    if a.screenshot:
+        st = a.state
+        app.cfg = {"view": "grid" if st == "grid" else "list", "sort": "name", "hidden": False}
+        app.load()
+        if file:
+            app.open_entry(Entry(file))
+        if st in ("select", "info", "input"):
+            app.start_select()
+            for e in app.entries[1:4 if st == "select" else 2]:
+                app.toggle(e.path)
+            if st == "info":
+                app.info()
+            elif st == "input":
+                app.act_rename()
+        elif st == "places":
+            app.drawer = True
+        elif st == "menu":
+            app.menu()
+        elif st == "clip":
+            app.clip = ("copy", [e.path for e in app.entries[:3]])
+        elif st == "job":
+            app.run_job("copy", [e.path for e in app.entries[:3]], "/tmp")
+            app.job.total, app.job.copied, app.job.current = 100, 42, "IMG_0001.jpg"
+        elif st == "player":
+            app.player = {"proc": None, "name": "Field recording.ogg", "t": time.monotonic() - 83}
+        if st == "grid":
+            # let the thumbnails finish
+            app.draw()
+            t0 = time.monotonic()
+            while app.thumbs.want and time.monotonic() - t0 < 10:
+                time.sleep(0.05)
+            time.sleep(0.2)
+        app.draw()
+        app.pg.image.save(app.screen, a.screenshot)
+        return
+    app.load()
+    if file:
+        e = Entry(file)
+        app.open_entry(e)
+    app.run()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    sys.exit(main())

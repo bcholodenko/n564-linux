@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Draw the N564 desktop artwork: the Camera icon and the sway wallpaper
+"""Draw the N564 desktop artwork: the Camera, Navigator and Files icons and the sway wallpaper
 (dark topographic contours, matching the boot logo and the home screen).
 
   python3 tools/make-art.py OUTDIR
 
-writes OUTDIR/n564-camera.png (256x256) and OUTDIR/n564-wallpaper.png
+writes OUTDIR/n564-camera.png, n564-nav.png, n564-files.png (256x256) and OUTDIR/n564-wallpaper.png
 (1024x1024, used with "fill" so it suits both orientations). Needs Pillow.
 """
 import math
@@ -96,6 +96,31 @@ def navigator_icon(size=256):
     return img.resize((size, size), Image.LANCZOS)
 
 
+def files_icon(size=256):
+    img, d = rounded_tile(size)
+    S = size * SS
+    lw = int(S * 0.035)
+    # a sheet of paper standing in the folder
+    d.rounded_rectangle((S * 0.28, S * 0.20, S * 0.70, S * 0.62), int(S * 0.025), fill=PANEL,
+                        outline=DIM, width=int(S * 0.022))
+    for i, y in enumerate((0.29, 0.36, 0.43)):
+        d.line([(S * 0.35, S * y), (S * (0.63 if i < 2 else 0.53), S * y)], fill=DIM, width=int(S * 0.018))
+    # folder: back with its tab, then the front flap
+    x0, x1, y0, y1 = S * 0.14, S * 0.86, S * 0.28, S * 0.80
+    back = [(x0, y1), (x0, y0), (S * 0.38, y0), (S * 0.45, y0 + S * 0.07), (x1, y0 + S * 0.07), (x1, y1)]
+    d.line(back + [back[0]], fill=TEXT, width=lw, joint="curve")
+    front = [(x0, y1), (S * 0.19, S * 0.46), (S * 0.91, S * 0.46), (x1, y1)]
+    d.polygon(front, fill=(20, 26, 32))
+    d.line(front + [front[0]], fill=TEXT, width=lw, joint="curve")
+    # contour lines on the flap, like the boot logo and the wallpaper
+    for k, col in enumerate(((40, 92, 70), ACCENT)):
+        yy = S * (0.60 + k * 0.08)
+        pts = [(S * (0.24 + i * 0.03), yy + math.sin(i * 0.7 + k) * S * 0.018) for i in range(19)]
+        d.line(pts, fill=col, width=int(S * (0.016 if k == 0 else 0.022)), joint="curve")
+    img = mask_to_tile(img, size)
+    return img.resize((size, size), Image.LANCZOS)
+
+
 def wallpaper(size=1024):
     S = size * 2
     img = Image.new("RGB", (S, S), BG)
@@ -111,5 +136,6 @@ if __name__ == "__main__":
     os.makedirs(out, exist_ok=True)
     camera_icon().save(os.path.join(out, "n564-camera.png"))
     navigator_icon().save(os.path.join(out, "n564-nav.png"))
+    files_icon().save(os.path.join(out, "n564-files.png"))
     wallpaper().save(os.path.join(out, "n564-wallpaper.png"), optimize=False)
     print("wrote", out)

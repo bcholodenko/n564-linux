@@ -1,0 +1,10 @@
+[Unit]
+Description=Low battery warnings and safe shutdown (n564-battery)
+
+[Service]
+ExecStart=/usr/local/sbin/n564-battery
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

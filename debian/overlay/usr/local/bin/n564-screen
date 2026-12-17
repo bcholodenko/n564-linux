@@ -1,13 +1,22 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# n564-screen: on | off | toggle | status
+# n564-screen: on | off | toggle | status | lock
 # Screen on/off for the power key, swayidle and the home screen's power menu.
 # The flag file tells n564-powerkey that the screen is off (it may then sleep).
+# With a screen lock PIN set (Settings), turning the screen off also locks it.
 FLAG=${XDG_RUNTIME_DIR:-/tmp}/n564-screen.off
+lock() {
+  [ -e "$HOME/.config/n564-lock.json" ] || return 0
+  R=${XDG_RUNTIME_DIR:-/tmp}
+  pid=$(cat "$R/n564-launcher.pid" 2>/dev/null) || return 0
+  echo lock > "$R/n564-launcher.open" && kill -USR2 "$pid" 2>/dev/null
+  return 0
+}
 case "$1" in
   on)     rm -f "$FLAG"; n564-backlight on ;;
-  off)    [ -e "$FLAG" ] || date +%s > "$FLAG"; n564-backlight off ;;
+  off)    [ -e "$FLAG" ] || date +%s > "$FLAG"; n564-backlight off; lock ;;
+  lock)   lock ;;
   toggle) if [ -e "$FLAG" ]; then "$0" on; else "$0" off; fi ;;
   status) if [ -e "$FLAG" ]; then echo off; else echo on; fi ;;
-  *) echo "usage: $0 on|off|toggle|status" >&2; exit 1 ;;
+  *) echo "usage: $0 on|off|toggle|status|lock" >&2; exit 1 ;;
 esac

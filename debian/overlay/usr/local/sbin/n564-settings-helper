@@ -9,7 +9,15 @@ Run by n564-launcher through sudo without a password
   timezone Area/City                  set the time zone (must exist in zoneinfo)
   lowpower on|off|apply|status        low power mode (kept across reboots)
   suspend                             sleep now (n564-powerkey, screen off)
+  updates check|install|run|status   Debian updates (Settings › Software updates)
+  sleepfor SECONDS                    sleep, woken by the RTC after 30..86400 s
+                                      (Navigator's expedition mode); returns
+                                      once awake again
   power reboot|poweroff               restart or power off (home screen menu)
+  parked on|off|status                Car Dash with the engine off: CPU capped
+                                      at 400 MHz and the GPS engine paused
+                                      (unless Navigator is open); off puts
+                                      both back
 
 Low power mode: CPU capped at 800 MHz, Wi-Fi power saving on, Bluetooth off.
 The desktop side (dimmer screen, screen off after 30 s) is done by the
@@ -21,11 +29,14 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 STATE_DIR = "/var/lib/n564"
 FLAG = STATE_DIR + "/lowpower"            # exists = low power mode on
 SAVED = STATE_DIR + "/lowpower-saved.json"
 CPU_CAP_KHZ = 800000
+PARKED = "/run/n564-parked"               # exists = parked (see parked())
+PARKED_KHZ = 400000
 
 
 def sbin(prog):
@@ -93,17 +104,48 @@ def wifi_powersave_get():
     return "on" in out.lower()
 
 
-def cpu_cap(on):
+def cpu_cap(on, khz=CPU_CAP_KHZ):
     for p in glob.glob("/sys/devices/system/cpu/cpufreq/policy*"):
         top = int(read(p + "/cpuinfo_max_freq", "0") or 0)
         if not top:
             continue
         if on:
             freqs = [int(x) for x in read(p + "/scaling_available_frequencies").split() if x.isdigit()]
-            cap = max([f for f in freqs if f <= CPU_CAP_KHZ] or [min(CPU_CAP_KHZ, top)])
+            cap = max([f for f in freqs if f <= khz] or [min(freqs or [khz])])
             write(p + "/scaling_max_freq", cap)
         else:
             write(p + "/scaling_max_freq", top)
+
+
+def parked(cmd):
+    """Car Dash saw the engine stop and turned the screen off: slow the CPU
+    and pause the GPS engine until it wakes (touch, power key or the engine
+    starting). Bluetooth and Wi-Fi stay on: the OBD adapter and the other
+    tablet still talk to it."""
+    if cmd == "status":
+        print("on" if os.path.exists(PARKED) else "off")
+        return 0
+    if cmd == "on":
+        gnss = False
+        nav = subprocess.run(["pgrep", "-f", "n564nav"], capture_output=True).stdout.strip()
+        if not nav and subprocess.run(["systemctl", "is-active", "--quiet", "n564-gnss.service"]).returncode == 0:
+            gnss = subprocess.run(["systemctl", "kill", "-s", "SIGUSR1", "n564-gnss.service"]).returncode == 0
+        with open(PARKED, "w") as f:
+            json.dump({"gnss": gnss, "t": time.time()}, f)
+        cpu_cap(True, PARKED_KHZ)
+        return 0
+    try:
+        st = json.load(open(PARKED))
+    except (OSError, ValueError):
+        st = {"gnss": True}
+    try:
+        os.remove(PARKED)
+    except OSError:
+        pass
+    cpu_cap(os.path.exists(FLAG))           # low power mode keeps its own cap
+    if st.get("gnss") or os.path.exists("/run/n564-gnss.paused"):
+        subprocess.run(["systemctl", "kill", "-s", "SIGUSR2", "n564-gnss.service"])
+    return 0
 
 
 def lowpower(cmd):
@@ -135,6 +177,175 @@ def lowpower(cmd):
     return 0
 
 
+def sleepfor(secs):
+    """Suspend with an RTC alarm; return 0 once woken (by the alarm or a key)."""
+    if "freeze" not in read("/sys/power/state") and "mem" not in read("/sys/power/state"):
+        print("this kernel cannot suspend", file=sys.stderr)
+        return 2
+    alarm = "/sys/class/rtc/rtc0/wakealarm"
+    try:
+        write(alarm, 0)
+        write(alarm, "+%d" % secs)
+    except OSError as e:
+        print("no RTC alarm: %s" % e, file=sys.stderr)
+        return 2
+    gap = lambda: time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+    b0 = gap()
+    r = subprocess.run(["systemctl", "suspend"], capture_output=True, text=True)
+    if r.returncode:
+        print("systemctl suspend failed: %s" % r.stderr.strip(), file=sys.stderr)
+        return 1
+    # systemctl returns before the sleep: wait until we were frozen and thawed
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and gap() - b0 < 1:
+        time.sleep(0.2)
+    print("asleep %.0f s" % (gap() - b0))
+    return 0
+
+
+# ---- software updates -------------------------------------------------------
+#
+# Only what Debian 13 publishes for the installed release (security and point
+# release fixes), with `apt-get upgrade`: it never removes a package, never
+# installs a new one and never moves to another release. Changed config files
+# keep the local version. Kernel and boot packages are held, because the N564
+# boots its own kernel image (flash a new boot.img for that). Everything N564
+# (/usr/local, boot image, modules in extra/) is outside apt and untouched.
+
+UPD_LIST = STATE_DIR + "/updates.json"          # last check: what can be upgraded
+UPD_STATUS = "/run/n564-updates.json"           # progress of a running install
+UPD_LOG = "/var/log/n564-updates.log"
+UPD_HOLD = ("linux-image-", "linux-headers-", "linux-modules-", "flash-kernel", "u-boot", "grub-")
+APT_ENV = dict(os.environ, DEBIAN_FRONTEND="noninteractive", APT_LISTCHANGES_FRONTEND="none",
+               NEEDRESTART_MODE="l", LC_ALL="C")
+APT_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
+            "-o", "APT::Get::Show-Upgraded=true", "-q"]
+RESTART_HINTS = ("libc6", "sway", "wlroots", "libwlroots", "mesa", "libgl1", "libegl", "libgbm",
+                 "pipewire", "wireplumber", "python3.", "libpython3", "systemd", "dbus", "openssl",
+                 "libssl", "udev", "libsdl2", "python3-pygame")
+
+
+def _json_write(path, data, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _upgradable():
+    """[(name, old, new, security)] from a dry run of apt-get upgrade."""
+    r = subprocess.run(["apt-get", "-s", "upgrade"] + APT_OPTS, capture_output=True, text=True,
+                       env=APT_ENV, timeout=300)
+    out = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"Inst (\S+) \[([^\]]+)\] \((\S+) (.*?)\)", line)
+        if m:
+            out.append((m.group(1), m.group(2), m.group(3), "security" in m.group(4).lower()))
+    return out, r.returncode, r.stderr.strip()
+
+
+def _running():
+    r = subprocess.run(["systemctl", "is-active", "--quiet", "n564-updates.service"])
+    return r.returncode == 0
+
+
+def updates_check():
+    if _running():
+        print(json.dumps({"error": "an install is running"}))
+        return 1
+    data = {"checked": time.time(), "packages": [], "error": None}
+    r = subprocess.run(["apt-get", "update", "-q"], capture_output=True, text=True, env=APT_ENV, timeout=600)
+    if r.returncode:
+        err = (r.stderr.strip().splitlines() or ["apt-get update failed"])[-1]
+        data["error"] = "no internet" if ("resolve" in err or "Could not connect" in err
+                                           or "Temporary failure" in err) else err[:160]
+    pk, rc, err = _upgradable()
+    if rc and not data["error"]:
+        data["error"] = (err.splitlines() or ["apt-get -s upgrade failed"])[-1][:160]
+    data["packages"] = [{"name": n, "old": o, "new": v, "security": sec,
+                         "held": n.startswith(UPD_HOLD)} for n, o, v, sec in pk]
+    _json_write(UPD_LIST, data)
+    print(json.dumps(data))
+    return 0 if not data["error"] else 1
+
+
+def updates_install():
+    if _running():
+        return 0
+    try:
+        os.remove(UPD_STATUS)
+    except OSError:
+        pass
+    r = subprocess.run(["systemd-run", "--unit=n564-updates", "--collect", "--quiet",
+                        "--property=Nice=5", "--description=N564 software updates",
+                        os.path.abspath(__file__), "updates", "run"], capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
+def updates_run():
+    """The install itself (runs as the transient n564-updates.service, so it
+    carries on if the home screen is closed or the screen locks)."""
+    st = {"state": "running", "started": time.time(), "done": 0, "total": 0, "current": "",
+          "restart": False, "error": None, "count": 0}
+    _json_write(UPD_STATUS, st)
+    log = open(UPD_LOG, "a")
+    log.write("\n==== %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+    held = []
+    try:
+        # finish anything an earlier run left half done
+        subprocess.run(["dpkg", "--configure", "-a"], stdout=log, stderr=log, env=APT_ENV)
+        installed = subprocess.run(["dpkg-query", "-W", "-f", "${Package} ${db:Status-Abbrev}\n"],
+                                   capture_output=True, text=True).stdout.split("\n")
+        already = set(subprocess.run(["apt-mark", "showhold"], capture_output=True, text=True).stdout.split())
+        for line in installed:
+            f = line.split()
+            if len(f) == 2 and f[1].startswith("ii") and f[0].startswith(UPD_HOLD) and f[0] not in already:
+                held.append(f[0])
+        if held:
+            subprocess.run(["apt-mark", "hold"] + held, stdout=log, stderr=log)
+        pk, _, _ = _upgradable()
+        st["total"] = len(pk) * 2 or 1
+        st["count"] = len(pk)
+        names = {n for n, _, _, _ in pk}
+        st["restart"] = any(n.startswith(RESTART_HINTS) for n in names)
+        _json_write(UPD_STATUS, st)
+        if pk:
+            p = subprocess.Popen(["apt-get", "-y", "upgrade"] + APT_OPTS, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, env=APT_ENV)
+            for line in p.stdout:
+                log.write(line)
+                m = re.match(r"(Unpacking|Setting up) (\S+?)(:\S+)? ", line)
+                if m:
+                    st["done"] = min(st["total"], st["done"] + 1)
+                    st["current"] = ("INSTALLING " if m.group(1) == "Unpacking" else "SETTING UP ") + m.group(2)
+                    _json_write(UPD_STATUS, st)
+            rc = p.wait()
+            if rc:
+                subprocess.run(["dpkg", "--configure", "-a"], stdout=log, stderr=log, env=APT_ENV)
+                st["error"] = "apt-get upgrade failed (see %s)" % UPD_LOG
+    except Exception as e:                       # keep a record, never leave "running"
+        st["error"] = str(e)[:160]
+    finally:
+        if held:
+            subprocess.run(["apt-mark", "unhold"] + held, stdout=log, stderr=log)
+        log.close()
+        st["state"] = "failed" if st["error"] else "done"
+        st["finished"] = time.time()
+        _json_write(UPD_STATUS, st)
+        try:
+            pk, _, _ = _upgradable()
+            _json_write(UPD_LIST, {"checked": time.time(), "error": None, "packages": [
+                {"name": n, "old": o, "new": v, "security": sec, "held": n.startswith(UPD_HOLD)}
+                for n, o, v, sec in pk]})
+        except Exception:
+            pass
+    return 0 if not st["error"] else 1
+
+
 def main():
     a = sys.argv[1:]
     if os.geteuid() != 0:
@@ -147,8 +358,17 @@ def main():
         return lowpower(a[1])
     if len(a) == 2 and a[0] == "power" and a[1] in ("reboot", "poweroff"):
         return subprocess.run(["systemctl", a[1]]).returncode
+    if len(a) == 2 and a[0] == "parked" and a[1] in ("on", "off", "status"):
+        return parked(a[1])
     if a == ["suspend"]:
         return subprocess.run(["systemctl", "suspend"]).returncode
+    if len(a) == 2 and a[0] == "updates" and a[1] in ("check", "install", "run", "status"):
+        if a[1] == "status":
+            print(read(UPD_STATUS) or "{}")
+            return 0
+        return {"check": updates_check, "install": updates_install, "run": updates_run}[a[1]]()
+    if len(a) == 2 and a[0] == "sleepfor" and a[1].isdigit() and 30 <= int(a[1]) <= 86400:
+        return sleepfor(int(a[1]))
     sys.exit(__doc__)
 
 

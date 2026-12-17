@@ -14,16 +14,22 @@ ap = argparse.ArgumentParser()
 ap.add_argument('zimage'); ap.add_argument('dtb'); ap.add_argument('out')
 ap.add_argument('--initramfs', help='cpio(.gz); default: empty initramfs')
 ap.add_argument('--cmdline', default='root=/dev/mmcblk0p30 rootfstype=ext4 rootwait rw '
-                'console=tty0 fbcon=rotate:1 loglevel=4')
+                'console=tty0 fbcon=rotate:1 quiet loglevel=1 systemd.show_status=false '
+                'udev.log_level=3 logo.nologo vt.global_cursor_default=0')
 a = ap.parse_args()
 
 kernel = open(a.zimage, 'rb').read() + open(a.dtb, 'rb').read()
 if a.initramfs:
     ramdisk = open(a.initramfs, 'rb').read()
-else:  # newc archive containing only the trailer
-    tr = (b'070701' + b'00000000' * 6 + b'00000001' + b'00000000' * 4 +
-          b'0000000B' + b'00000000' + b'TRAILER!!!\0')
-    ramdisk = gzip.compress(tr + b'\0' * ((-len(tr)) % 4))
+else:  # newc archive holding only the trailer (an empty initramfs)
+    # fields: ino mode uid gid nlink mtime filesize devmajor devminor rdevmajor
+    # rdevminor namesize check. (Before boot v28 filesize was 1 instead of nlink,
+    # so the kernel printed "Initramfs unpacking failed" at emergency level.)
+    name = b'TRAILER!!!\0'
+    fields = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(name), 0]
+    tr = b'070701' + b''.join(b'%08X' % v for v in fields) + name
+    tr += b'\0' * ((-len(tr)) % 4)
+    ramdisk = gzip.compress(tr + b'\0' * ((-len(tr)) % 512), mtime=0)
 
 page, base = 2048, 0x80000000
 sha = hashlib.sha1()

@@ -12,11 +12,17 @@ all happen in this one process.
 Output: NMEA lines on stdout, and (with --pty) on a pseudo-terminal whose
 path is symlinked to /run/gnss-nmea for gpsd.
 
+Signals: SIGUSR1 pauses the GNSS engine (QMI LOC stop: the modem stops
+tracking and saves power), SIGUSR2 resumes it. The pty stays open
+meanwhile, so gpsd and its clients just see no fixes. While paused,
+/run/n564-gnss.paused exists. Car Dash uses this (through
+n564-settings-helper parked) while the car is parked.
+
 Requires: kernel QRTR, modem booted (rmtfs, pd-mapper, tqftpserv running),
 and the memshare service in the device tree (boot v13+): without it the
 modem's engine never turns on and no satellites are ever reported.
 """
-import argparse, os, select, socket, struct, sys, time
+import argparse, os, select, signal, socket, struct, sys, time
 
 AF_QIPCRTR = getattr(socket, "AF_QIPCRTR", 42)
 QRTR_PORT_CTRL = 0xFFFFFFFE
@@ -80,7 +86,12 @@ def parse_tlvs(body):
     return out
 
 
+PAUSED = "/run/n564-gnss.paused"
+
+
 class LocClient:
+    want_pause = False
+
     def __init__(self):
         self.sock = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
         where = find_service(self.sock, QMI_SVC_LOC)
@@ -131,6 +142,9 @@ class LocClient:
         self.request(MSG_INFORM_CLIENT_REVISION, tlv(0x01, struct.pack("<I", 2)))
         mask = EV_NMEA | EV_POSITION_REPORT | EV_GNSS_SV_INFO
         self.request(MSG_REG_EVENTS, tlv(0x01, struct.pack("<Q", mask)))
+        self.track(interval_ms)
+
+    def track(self, interval_ms):
         # Hand the engine the current time (if the clock has been set) so it
         # knows which satellites to look for: noticeably faster first fixes.
         if time.time() > 1.7e9:
@@ -154,10 +168,33 @@ class LocClient:
         except Exception as e:  # best effort on shutdown
             log("stop:", e)
 
-    def run(self):
+    def run(self, interval_ms):
+        """Read reports; pause/resume when asked (flags set by the signal
+        handlers in main)."""
+        paused = False
         while True:
-            data, _ = self.sock.recvfrom(65536)
-            self.handle(data)
+            want = self.want_pause
+            if want != paused:
+                try:
+                    if want:
+                        self.request(MSG_STOP, tlv(0x01, struct.pack("<B", 0)), timeout=3)
+                        open(PAUSED, "w").close()
+                        log("paused")
+                    else:
+                        self.track(interval_ms)
+                        try:
+                            os.unlink(PAUSED)
+                        except FileNotFoundError:
+                            pass
+                        log("resumed")
+                    paused = want
+                except (RuntimeError, TimeoutError) as e:
+                    log("pause/resume:", e)
+                    time.sleep(1)
+            r, _, _ = select.select([self.sock], [], [], 1.0)
+            if r:
+                data, _ = self.sock.recvfrom(65536)
+                self.handle(data)
 
 
 def main():
@@ -195,13 +232,33 @@ def main():
             os.write(master, (line + "\r\n").encode())
     loc.emit = emit
 
+    def pause(*_):
+        loc.want_pause = True
+
+    def resume(*_):
+        loc.want_pause = False
+
+    def term(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGUSR1, pause)
+    signal.signal(signal.SIGUSR2, resume)
+    signal.signal(signal.SIGTERM, term)       # so the engine is stopped below
+    try:
+        os.unlink(PAUSED)
+    except OSError:
+        pass
+
     loc.start(a.interval)
     try:
-        loc.run()
+        loc.run(a.interval)
     except KeyboardInterrupt:
         pass
     finally:
         loc.stop()
+        try:
+            os.unlink(PAUSED)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

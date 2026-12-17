@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Bluetooth for the N564 desktop (drives bluetoothd through bluetoothctl).
+
+The Bluetooth screen itself is a page of the home screen's Settings
+(n564-launcher imports the Bluetooth class below). This command:
+
+  n564-bluetooth            open Settings › Bluetooth on the home screen
+  n564-bluetooth --status   print the controller and the paired devices
+
+Pairing runs one bluetoothctl session with a KeyboardDisplay agent: a code
+to compare (phones, computers) or to type (keyboards) is handed to the page
+through `prompt`, and the answer comes back through answer(). Paired devices
+are trusted, so they reconnect by themselves when switched on.
+"""
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+
+BTCTL = os.environ.get("N564_BTCTL", "bluetoothctl")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x01|\x02|\r")
+MAC = r"([0-9A-F]{2}(?::[0-9A-F]{2}){5})"
+
+KIND = {"audio-headset": "HEADSET", "audio-headphones": "HEADPHONES", "audio-card": "SPEAKER",
+        "input-keyboard": "KEYBOARD", "input-mouse": "MOUSE", "input-tablet": "PEN TABLET",
+        "input-gaming": "GAME CONTROLLER", "phone": "PHONE", "computer": "COMPUTER",
+        "camera-video": "CAMERA", "printer": "PRINTER", "multimedia-player": "MEDIA PLAYER"}
+
+
+def clean(s):
+    return ANSI.sub("", s)
+
+
+def ctl(*args, timeout=8):
+    try:
+        r = subprocess.run([BTCTL, *args], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return clean(r.stdout + r.stderr)
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT"
+    except OSError:
+        return "NOTFOUND"
+
+
+def parse_info(text):
+    d = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if ":" in line:
+            k, v = line.split(":", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+class Bluetooth:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.devices = {}           # mac -> dict
+        self.controller = {}
+        self.error = None           # no-bluez | no-daemon | no-controller | denied
+        self.busy = None            # "PAIRING WITH ..." while something runs
+        self.result = None          # ("ok" | "err", text)
+        self.result_t = 0
+        self.prompt = None          # ("confirm" | "display", code, name) during pairing
+        self.answers = queue.Queue()
+        self.scanning = False
+        self.cancel = False
+
+    # -- reading state
+
+    def refresh(self):
+        out = ctl("show", timeout=6)
+        if out == "NOTFOUND":
+            self.error = "no-bluez"
+            return
+        if out == "TIMEOUT" or "Waiting to connect" in out:
+            self.error = "no-daemon"
+            return
+        if "No default controller" in out:
+            self.error = "no-controller"
+            return
+        if "Access denied" in out or "not allowed" in out.lower():
+            self.error = "denied"
+            return
+        self.error = None
+        info = parse_info(out)
+        addr = re.search(r"Controller " + MAC, out)
+        devs = {}
+        for line in ctl("devices").splitlines():
+            m = re.match(r"\s*Device " + MAC + r" (.*)$", line)
+            if m:
+                devs[m.group(1)] = m.group(2).strip()
+        paired = set(re.findall(r"Device " + MAC, ctl("devices", "Paired")))
+        new = {}
+        for mac, name in devs.items():
+            unnamed = name.replace("-", ":") == mac
+            if unnamed and mac not in paired:
+                continue                # beacons and the like: nothing to show
+            old = self.devices.get(mac, {})
+            d = parse_info(ctl("info", mac, timeout=4))
+            rssi = d.get("RSSI", "")
+            m = re.search(r"-?\d+", rssi.split("(")[-1]) if rssi else None
+            bat = re.search(r"\((\d+)\)", d.get("Battery Percentage", ""))
+            new[mac] = {"mac": mac, "name": d.get("Alias") or d.get("Name") or name,
+                        "kind": KIND.get(d.get("Icon", ""), "DEVICE"),
+                        "paired": d.get("Paired") == "yes" or mac in paired,
+                        "connected": d.get("Connected") == "yes",
+                        "trusted": d.get("Trusted") == "yes",
+                        "rssi": int(m.group(0)) if m else old.get("rssi"),
+                        "battery": int(bat.group(1)) if bat else None}
+        with self.lock:
+            self.controller = {"powered": info.get("Powered") == "yes",
+                               "name": info.get("Alias") or info.get("Name", ""),
+                               "address": addr.group(1) if addr else "",
+                               "discoverable": info.get("Discoverable") == "yes"}
+            self.devices = new
+
+    def paired(self):
+        with self.lock:
+            return sorted((d for d in self.devices.values() if d["paired"]),
+                          key=lambda d: (not d["connected"], d["name"].lower()))
+
+    def available(self):
+        with self.lock:
+            return sorted((d for d in self.devices.values() if not d["paired"]),
+                          key=lambda d: -(d["rssi"] if d["rssi"] is not None else -200))
+
+    # -- actions (run them in a thread)
+
+    def scan(self, seconds=20):
+        self.scanning = True
+        try:
+            ctl("--timeout", str(seconds), "scan", "on", timeout=seconds + 10)
+        finally:
+            self.scanning = False
+
+    def _done(self, ok, text):
+        self.result = ("ok" if ok else "err", text)
+        self.result_t = time.time()
+        self.busy = None
+        try:
+            self.refresh()
+        except Exception:
+            pass
+
+    def connect(self, mac, name):
+        self.busy = "CONNECTING TO %s" % name.upper()
+        out = ctl("connect", mac, timeout=25)
+        ok = "Connection successful" in out or "already connected" in out.lower()
+        self._done(ok, ("CONNECTED TO %s" if ok else "COULD NOT CONNECT TO %s · IS IT ON?") % name.upper())
+
+    def disconnect(self, mac, name):
+        self.busy = "DISCONNECTING %s" % name.upper()
+        out = ctl("disconnect", mac, timeout=15)
+        self._done("Successful" in out or "not connected" in out.lower(), "DISCONNECTED %s" % name.upper())
+
+    def forget(self, mac, name):
+        self.busy = "FORGETTING %s" % name.upper()
+        out = ctl("remove", mac, timeout=10)
+        self._done("removed" in out.lower(), "FORGOT %s" % name.upper())
+
+    def set_power(self, on):
+        ctl("power", "on" if on else "off", timeout=10)
+        self.refresh()
+
+    def answer(self, yes):
+        self.answers.put(bool(yes))
+
+    def pair(self, mac, name):
+        """Pair, trust and connect in one bluetoothctl session (its agent asks
+        for codes on stdout, we answer on stdin)."""
+        self.busy = "PAIRING WITH %s" % name.upper()
+        self.cancel = False
+        while not self.answers.empty():
+            self.answers.get_nowait()
+        try:
+            p = subprocess.Popen([BTCTL], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, bufsize=1)
+        except OSError:
+            self._done(False, "BLUETOOTHCTL IS MISSING")
+            return
+        lines = queue.Queue()
+
+        def reader():
+            buf = ""
+            while True:
+                ch = p.stdout.read(1)
+                if not ch:
+                    break
+                buf += ch
+                # prompts end without a newline: hand them over as soon as they look complete
+                if ch == "\n" or buf.rstrip().endswith(("(yes/no):", "Enter PIN code:", "0-999999):")):
+                    lines.put(clean(buf))
+                    buf = ""
+            lines.put(None)
+        threading.Thread(target=reader, daemon=True).start()
+
+        def send(cmd):
+            try:
+                p.stdin.write(cmd + "\n")
+                p.stdin.flush()
+            except OSError:
+                pass
+
+        def wait_for(patterns, timeout):
+            end = time.time() + timeout
+            while time.time() < end and not self.cancel:
+                try:
+                    line = lines.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    return None, ""
+                for pat in patterns:
+                    m = re.search(pat, line)
+                    if m:
+                        return pat, m
+            return None, None
+
+        ok, msg = False, "PAIRING FAILED"
+        obd = is_obd(name)
+        try:
+            send("agent KeyboardDisplay")
+            send("default-agent")
+            send("pair " + mac)
+            pats = [r"Confirm passkey (\d+)", r"Passkey: (\d+)", r"Enter PIN code:", r"Enter passkey",
+                    r"Authorize service", r"Request authorization", r"Pairing successful",
+                    r"Failed to pair: (\S+)", r"not available"]
+            while True:
+                pat, m = wait_for(pats, 60)
+                if pat is None:
+                    msg = "PAIRING CANCELLED" if self.cancel else "NO ANSWER FROM %s" % name.upper()
+                    break
+                if pat.startswith("Confirm passkey"):
+                    self.prompt = ("confirm", m.group(1), name)
+                    try:
+                        yes = self.answers.get(timeout=60)
+                    except queue.Empty:
+                        yes = False
+                    self.prompt = None
+                    send("yes" if yes else "no")
+                    if not yes:
+                        msg = "PAIRING CANCELLED"
+                        break
+                elif pat.startswith("Passkey"):
+                    self.prompt = ("display", m.group(1), name)      # type it on the keyboard
+                elif pat.startswith("Enter PIN"):
+                    send("1234" if obd else "0000")                   # old devices: the usual PIN
+                elif pat.startswith("Enter passkey"):
+                    send("000000")
+                elif pat.startswith(("Authorize", "Request authorization")):
+                    send("yes")
+                elif pat.startswith("Pairing successful"):
+                    ok = True
+                    break
+                elif pat.startswith("Failed"):
+                    err = m.group(1).rsplit(".", 1)[-1]
+                    msg = {"AuthenticationFailed": "THE CODES DID NOT MATCH",
+                           "AuthenticationCanceled": "PAIRING CANCELLED",
+                           "AuthenticationRejected": "%s SAID NO" % name.upper(),
+                           "ConnectionAttemptFailed": "%s IS NOT ANSWERING · PUT IT IN PAIRING MODE" % name.upper(),
+                           "AlreadyExists": "ALREADY PAIRED"}.get(err, "PAIRING FAILED (%s)" % err)
+                    ok = err == "AlreadyExists"
+                    break
+                else:
+                    msg = "%s IS GONE · SCAN AGAIN" % name.upper()
+                    break
+            self.prompt = None
+            if ok:
+                send("trust " + mac)
+                self.busy = "CONNECTING TO %s" % name.upper()
+                send("connect " + mac)
+                pat, m = wait_for([r"Connection successful", r"Failed to connect"], 25)
+                if obd:     # serial adapters are opened by the app, not connected here
+                    msg = "PAIRED WITH %s · PICK IT IN CAR DASH" % name.upper()
+                else:
+                    msg = ("PAIRED AND CONNECTED: %s" if pat == r"Connection successful"
+                           else "PAIRED WITH %s · TAP IT TO CONNECT") % name.upper()
+        finally:
+            self.prompt = None
+            send("quit")
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        self._done(ok, msg)
+
+
+def is_obd(name):
+    """OBD2 adapters (ELM327 type) by their usual Bluetooth names."""
+    n = (name or "").upper()
+    return any(k in n for k in ("OBD", "VLINK", "VGATE", "ELM", "V-LINK", "VEEPEAK", "KONNWEI", "OBDLINK"))
+
+
+def open_page():
+    """Ask the running home screen to show its Bluetooth page (SIGUSR2)."""
+    import signal
+    run = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    try:
+        pid = int(open(os.path.join(run, "n564-launcher.pid")).read().strip())
+        with open(os.path.join(run, "n564-launcher.open"), "w") as f:
+            f.write("bluetooth\n")
+        os.kill(pid, signal.SIGUSR2)
+    except (OSError, ValueError):
+        sys.exit("n564-bluetooth: the home screen (n564-launcher) is not running; "
+                 "Bluetooth is in its Settings")
+
+
+def main():
+    if "--status" in sys.argv:
+        b = Bluetooth()
+        b.refresh()
+        if b.error:
+            sys.exit("bluetooth: %s" % b.error)
+        c = b.controller
+        print("%s (%s): %s" % (c["name"], c["address"], "on" if c["powered"] else "off"))
+        for d in b.paired():
+            print("  %s  %-28s %s%s" % (d["mac"], d["name"], "connected" if d["connected"] else "-",
+                                       "  %d%%" % d["battery"] if d["battery"] is not None else ""))
+        return
+    open_page()
+
+
+if __name__ == "__main__":
+    main()

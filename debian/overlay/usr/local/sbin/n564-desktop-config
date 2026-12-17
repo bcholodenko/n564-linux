@@ -77,6 +77,18 @@ def sway(path):
     s = re.sub(r"^exec swayidle -w timeout \d+ 'n564-backlight off' resume 'n564-backlight on'\s*$",
                "exec n564-idle", s, flags=re.M)
     s = s.replace("volume-down opens the app launcher", "volume-down opens the home screen")
+    # the on-screen keyboard starts hidden (it showed for a moment before the home
+    # screen); the Keyboard button, Settings and apps show it when needed
+    s = re.sub(r"^exec wvkbd-mobintl(?!.*--hidden)(.*)$", r"exec wvkbd-mobintl --hidden\1", s, flags=re.M)
+    # screen lock (n564-launcher): while locked sway is in this mode, so keyboard
+    # shortcuts cannot switch away; only the volume keys still work
+    if 'mode "n564-lock"' not in s:
+        s = s.rstrip("\n") + ('\n# screen lock: no shortcuts while the home screen asks for the PIN\n'
+                              'mode "n564-lock" {\n'
+                              '\tbindsym --locked XF86AudioRaiseVolume exec n564-volume up\n'
+                              '\tbindsym --locked XF86AudioLowerVolume exec n564-volume down\n'
+                              '\tbindsym --locked XF86AudioMute exec n564-volume mute\n'
+                              '}\n')
     if s != o:
         write(path, s)
         print("sway config updated")

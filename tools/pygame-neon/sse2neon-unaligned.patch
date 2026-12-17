@@ -1,0 +1,27 @@
+--- a/src_c/include/sse2neon.h
++++ b/src_c/include/sse2neon.h
+@@ -835,9 +835,9 @@
+ // https://msdn.microsoft.com/en-us/library/hhwf428f%28v=vs.90%29.aspx
+ FORCE_INLINE void _mm_storel_epi64(__m128i *a, __m128i b)
+ {
+-    uint64x1_t hi = vget_high_u64(vreinterpretq_u64_m128i(*a));
+-    uint64x1_t lo = vget_low_u64(vreinterpretq_u64_m128i(b));
+-    *a = vreinterpretq_m128i_u64(vcombine_u64(lo, hi));
++    /* n564: store exactly 8 bytes, any alignment (was a 16-byte aligned
++     * read-modify-write past the end of the pixel row). */
++    vst1_u8((uint8_t *) a, vget_low_u8(vreinterpretq_u8_m128i(b)));
+ }
+ 
+ // Stores the lower two single-precision floating point values of a to the
+@@ -1028,8 +1028,9 @@
+     /* Load the lower 64 bits of the value pointed to by p into the
+      * lower 64 bits of the result, zeroing the upper 64 bits of the result.
+      */
+-    return vreinterpretq_m128i_s32(
+-        vcombine_s32(vld1_s32((int32_t const *) p), vcreate_s32(0)));
++    /* n564: byte load, any alignment */
++    return vreinterpretq_m128i_u8(
++        vcombine_u8(vld1_u8((uint8_t const *) p), vcreate_u8(0)));
+ }
+ 
+ // Load a double-precision (64-bit) floating-point element from memory into the

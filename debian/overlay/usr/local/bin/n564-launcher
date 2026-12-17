@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """n564-launcher: touch home screen for the MiTAC N564 sway desktop.
 
-Big app tiles, volume and brightness sliders, Wi-Fi / rotation / keyboard /
-power buttons, and the open windows (tap to switch, x to close). It starts
+Big app tiles, volume and brightness sliders, Wi-Fi / rotation / settings /
+power buttons, a Settings page (with the Wi-Fi network list), and the open windows (tap to switch, x to close). It starts
 with sway, full screen on its own workspace ("home"); apps open on workspace
 1. The Apps button in the top bar and the volume-down key bring it back.
 
@@ -20,6 +20,8 @@ import colorsys
 import datetime
 import configparser
 import glob
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -38,6 +40,9 @@ ROT_LOCK = os.path.join(RUN, "n564-rotation.lock")
 BL_MANUAL = os.path.join(RUN, "n564-backlight.manual")
 TITLE = "Apps"
 USER_SETTINGS = os.path.expanduser("~/.config/n564-settings.json")   # shared with n564-idle
+LOCK_FILE = os.path.expanduser("~/.config/n564-lock.json")
+UPD_LIST = "/var/lib/n564/updates.json"         # written by the settings helper
+UPD_STATUS = "/run/n564-updates.json"   # PIN hash; exists = screen lock on
 HELPER = "/usr/local/sbin/n564-settings-helper"
 LOWPOWER_FLAG = "/var/lib/n564/lowpower"
 LOWPOWER_BRIGHT = 0.3
@@ -46,8 +51,13 @@ HOME_WS = "home"        # the launcher's own workspace, fullscreen
 APP_WS = "1"            # where apps open
 
 # Default pins, in order, for whichever of these are installed.
-DEFAULT_PINS = ["n564-nav", "n564-camera", "org.codeberg.dnkl.foot", "foot", "pcmanfm",
-                "firefox-esr", "firefox", "chromium", "vlc", "kiwix", "n564-wifi"]
+DEFAULT_PINS = ["n564-nav", "n564-camera", "n564-files", "org.codeberg.dnkl.foot", "foot",
+                "firefox-esr", "firefox", "chromium", "kiwix"]
+# Hidden once on every install, even when the user already has a hidden list
+# (the GPS test tools, and the old Wi-Fi app: Wi-Fi is in Settings now).
+AUTO_HIDE = ["xgps", "xgpsspeed", "n564-wifi"]
+# Pins of apps that were replaced: old id -> new id.
+REPLACED = {"pcmanfm": "n564-files"}
 # Hidden unless the user unhides them (duplicates and helpers).
 DEFAULT_HIDDEN = ["org.codeberg.dnkl.footclient", "org.codeberg.dnkl.foot-server",
                   "footclient", "foot-server", "pcmanfm-desktop-pref",
@@ -222,6 +232,128 @@ class App:
         return argv
 
 
+def _ago(t):
+    s = max(0, time.time() - t)
+    if s < 90:
+        return "just now"
+    if s < 5400:
+        return "%d min ago" % (s / 60)
+    if s < 172800:
+        return "%d h ago" % (s / 3600)
+    return "%d days ago" % (s / 86400)
+
+
+def lock_enabled():
+    return os.path.exists(LOCK_FILE)
+
+
+def _pin_hash(pin, salt):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 60000).hex()
+
+
+def pin_set(pin):
+    salt = os.urandom(16).hex()
+    data = json.dumps({"salt": salt, "hash": _pin_hash(pin, salt), "len": len(pin)})
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    tmp = LOCK_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+    os.replace(tmp, LOCK_FILE)
+
+
+def pin_check(pin):
+    try:
+        with open(LOCK_FILE) as f:
+            d = json.load(f)
+        return hmac.compare_digest(_pin_hash(pin, d["salt"]), d["hash"])
+    except (OSError, ValueError, KeyError):
+        return True             # no readable PIN: never lock anyone out
+
+
+def pin_len():
+    try:
+        with open(LOCK_FILE) as f:
+            return int(json.load(f).get("len", 0))
+    except (OSError, ValueError):
+        return 0
+
+
+def load_wifi():
+    """The Wifi class of n564-wifi (wpa_cli), beside this script or installed."""
+    return load_backend("n564-wifi")
+
+
+def load_bluetooth():
+    """The Bluetooth class of n564-bluetooth (bluetoothctl)."""
+    return load_backend("n564-bluetooth")
+
+
+def load_backend(prog):
+    import importlib.machinery
+    import importlib.util
+    mod = prog.replace("-", "")
+    for p in (os.path.join(os.path.dirname(os.path.realpath(__file__)), prog),
+              "/usr/local/bin/" + prog):
+        if os.path.exists(p):
+            try:
+                loader = importlib.machinery.SourceFileLoader(mod, p)
+                spec = importlib.util.spec_from_loader(mod, loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod
+            except Exception:
+                pass
+    return None
+
+
+class DemoBluetooth:
+    """Made-up devices for --demo screenshots."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.error, self.busy, self.result, self.result_t, self.prompt = None, None, None, 0, None
+        self.scanning = True
+        self.controller = {"powered": True, "name": "n564-7f3a", "address": "00:22:4D:A1:7F:3A"}
+        mk = lambda mac, name, kind, paired, conn, rssi, bat=None: {
+            "mac": mac, "name": name, "kind": kind, "paired": paired, "connected": conn,
+            "trusted": paired, "rssi": rssi, "battery": bat}
+        self.devices = {d["mac"]: d for d in (
+            mk("11:22:33:44:55:01", "Trail Buds Pro", "HEADPHONES", True, True, -52, 80),
+            mk("11:22:33:44:55:02", "Folding Keyboard", "KEYBOARD", True, False, None),
+            mk("11:22:33:44:55:03", "Camp Speaker", "SPEAKER", False, False, -61),
+            mk("11:22:33:44:55:04", "Pixel 9", "PHONE", False, False, -70),
+            mk("11:22:33:44:55:05", "Travel Mouse", "MOUSE", False, False, -82))}
+
+    def refresh(self):
+        pass
+
+    def paired(self):
+        return [d for d in self.devices.values() if d["paired"]]
+
+    def available(self):
+        return [d for d in self.devices.values() if not d["paired"]]
+
+
+class DemoWifi:
+    """Made-up networks for --demo screenshots."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.error, self.busy, self.result, self.result_t = None, None, None, 0
+        self.networks = [{"ssid": "Basecamp", "signal": -48, "secure": True, "eap": False, "freq": 5180},
+                         {"ssid": "Ranger Station", "signal": -63, "secure": True, "eap": False, "freq": 2437},
+                         {"ssid": "Trailhead Cafe Guest", "signal": -71, "secure": False, "eap": False, "freq": 2412},
+                         {"ssid": "eduroam", "signal": -77, "secure": True, "eap": True, "freq": 5240},
+                         {"ssid": "DIRECT-4F Printer", "signal": -84, "secure": True, "eap": False, "freq": 2462}]
+        self.saved = {"Basecamp": "0", "Ranger Station": "1", "Home": "2"}
+        self.status = {"ssid": "Basecamp", "wpa_state": "COMPLETED", "ip_address": "10.127.1.155"}
+
+    def refresh(self, scan=False):
+        pass
+
+    def connected(self):
+        return self.status.get("ssid")
+
+
 def which(prog):
     if os.path.isabs(prog):
         return os.access(prog, os.X_OK)
@@ -337,6 +469,49 @@ def brightness_set(frac):
             f.write(str(v))
     except OSError:
         spawn(["n564-backlight", "set", str(v)])
+
+
+class BacklightWriter(threading.Thread):
+    """Writes the brightness off the UI thread, and only once the slider has
+    settled: the backlight takes a moment for every level it is given, so
+    writing each step of a drag made it crawl through all of them after
+    the finger had stopped."""
+    SETTLE = 0.25           # seconds without a change before the level is written
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.cv = threading.Condition()
+        self.target = None
+        self.t = 0.0
+        self.final = False
+
+    def set(self, frac, final=False):
+        with self.cv:
+            self.target, self.t = frac, time.monotonic()
+            self.final = self.final or final
+            self.cv.notify()
+
+    def run(self):
+        while True:
+            with self.cv:
+                while self.target is None:
+                    self.cv.wait()
+                while not self.final:
+                    left = self.SETTLE - (time.monotonic() - self.t)
+                    if left <= 0:
+                        break
+                    self.cv.wait(left)
+                v, final = self.target, self.final
+                self.target, self.final = None, False
+            if final:
+                # also records the level that n564-backlight on restores after idle
+                try:
+                    subprocess.run(["n564-backlight", "set", str(brightness_raw(v))],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    brightness_set(v)
+            else:
+                brightness_set(v)
 
 
 def sway_windows(own_pid):
@@ -718,8 +893,27 @@ class Launcher:
             self.cfg["pinned"] = [p for p in DEFAULT_PINS if p in ids]
             if "org.codeberg.dnkl.foot" in self.cfg["pinned"] and "foot" in self.cfg["pinned"]:
                 self.cfg["pinned"].remove("foot")
+        ids = {a.id for a in self.apps}
+        for old, new in REPLACED.items():
+            pins = self.cfg["pinned"]
+            if old in pins and old not in ids and new in ids:
+                if new in pins:
+                    pins.remove(old)
+                else:
+                    pins[pins.index(old)] = new
         if self.cfg["hidden"] is None:
             self.cfg["hidden"] = list(DEFAULT_HIDDEN)
+        done = self.cfg.setdefault("auto_hidden", [])
+        targets = AUTO_HIDE + [a.id for a in self.apps
+                               if a.id.lower().startswith("xgps") and a.id not in AUTO_HIDE]
+        if any(a not in done for a in targets):
+            for a in targets:
+                if a not in done:
+                    done.append(a)
+                    if a not in self.cfg["hidden"]:
+                        self.cfg["hidden"].append(a)
+            if not args.demo and not args.screenshot:
+                self.save()
 
         self.scroll = 0
         self.content_h = 0
@@ -731,6 +925,15 @@ class Launcher:
         self.ucfg = self.ucfg_load()
         self.slider_rects = {}
         self.watcher = None
+        self.blw = None             # brightness writer (started on first use)
+        self.slider_open = {}       # slider name -> time it locks again (tap to unlock, then slide)
+        self.sbar = None            # scroll bar drag on a settings page
+        self.r_sbar = self.sb_thumb = None
+        self.locked = False         # screen lock: asking for the PIN
+        self.lock_entry, self.lock_msg = "", ""
+        self.lock_fail, self.lock_until = 0, 0.0
+        self.prev_ws = None
+        self.pinflow = None
         self.landscape = False
         self.weather = None
         if not args.demo:
@@ -744,6 +947,7 @@ class Launcher:
         self.hits = []
         self.windows = []
         self.focused = True
+        self.waking = False              # swallowing the tap that woke the screen
         self.dirty = True
         self.vol_sent = 0
         self.auto_bl = (not args.demo and
@@ -755,11 +959,11 @@ class Launcher:
     # -- data
 
     def demo_apps(self):
-        names = ["Navigator", "Terminal", "Files", "Firefox ESR", "VLC media player",
-                 "Kiwix", "Wi-Fi", "Text Editor", "Image Viewer", "Calculator",
+        names = ["Navigator", "Terminal", "Files", "Firefox ESR", "Camera",
+                 "Kiwix", "Weather Radio", "Text Editor", "Image Viewer", "Calculator",
                  "Sudoku", "Music", "Settings", "Mines", "Chess", "Maps Maker"]
-        ids = ["n564-nav", "org.codeberg.dnkl.foot", "pcmanfm", "firefox-esr", "vlc",
-               "kiwix", "n564-wifi", "mousepad", "ristretto", "galculator",
+        ids = ["n564-nav", "org.codeberg.dnkl.foot", "n564-files", "firefox-esr", "n564-camera",
+               "kiwix", "weather-radio", "mousepad", "ristretto", "galculator",
                "gnome-sudoku", "lollypop", "settings", "gnome-mines", "xboard", "mapmaker"]
         return sorted([App(i, n, "true", "", False) for i, n in zip(ids, names)],
                       key=lambda a: a.name.lower())
@@ -775,7 +979,7 @@ class Launcher:
             self.bl_manual = False
             self.windows = [{"id": 1, "name": "Navigator", "app": "navigator", "focused": False},
                             {"id": 2, "name": "debian@n564: ~", "app": "foot", "focused": False},
-                            {"id": 3, "name": "Downloads - File Manager", "app": "pcmanfm", "focused": False}]
+                            {"id": 3, "name": "Files", "app": "n564-files", "focused": False}]
             return False
         old = self.state_key()
         now = time.monotonic()
@@ -807,7 +1011,8 @@ class Launcher:
         try:
             os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
             with open(CONFIG + ".tmp", "w") as f:
-                json.dump({"pinned": self.cfg["pinned"], "hidden": self.cfg["hidden"]}, f, indent=1)
+                json.dump({"pinned": self.cfg["pinned"], "hidden": self.cfg["hidden"],
+                           "auto_hidden": self.cfg.get("auto_hidden", [])}, f, indent=1)
             os.replace(CONFIG + ".tmp", CONFIG)
         except OSError:
             pass
@@ -992,8 +1197,11 @@ class Launcher:
     def draw(self):
         self.hits = []
         self.slider_rects = {}
+        self.r_sbar = self.sb_thumb = None
         self.screen.fill(BG)
-        if self.page:
+        if self.locked:
+            self.draw_lock_screen()
+        elif self.page:
             self.draw_page()
         else:
             self.draw_header()
@@ -1139,13 +1347,25 @@ class Launcher:
             self.hit(cr, on_chip, key=name + "-chip")
             right = cr.left - int(8 * s)
         track = self.pg.Rect(ic.right + int(10 * s), r.top, right - ic.right - int(10 * s), r.height)
+        opened = self.slider_open.get(name, 0) > time.monotonic() or self.slider == name
         self.pg.draw.rect(self.screen, BG, track)
-        self.pg.draw.rect(self.screen, LINE, track, 1)
         fill = track.inflate(-6, -6)
         fill.width = int(fill.width * max(0.0, min(1.0, value)))
-        self.pg.draw.rect(self.screen, DIM if muted else ACCENT, fill)
-        self.text(label, "mono", 15, BG if value > 0.25 and not muted else TEXT,
+        if opened:
+            self.pg.draw.rect(self.screen, DIM if muted else ACCENT, fill)
+            hx = max(track.left + 4, min(track.right - 4, fill.right))
+            self.pg.draw.rect(self.screen, TEXT, (hx - int(4 * s), track.top + 2, int(8 * s), track.height - 4))
+            self.pg.draw.rect(self.screen, ACCENT, track, 2)
+        else:
+            # locked: a quieter fill, and a hint; a tap unlocks it, then it slides
+            self.pg.draw.rect(self.screen, LINE if muted else (40, 120, 84), fill)
+            self.pg.draw.rect(self.screen, LINE, track, 1)
+            self.glyph("lock", track.right - int(18 * s), track.centery, int(8 * s), DIM)
+        self.text(label, "mono", 15, BG if value > 0.25 and not muted and opened else TEXT,
                   (track.left + int(12 * s), track.centery), "midleft")
+        if not opened and fill.width < track.width - int(150 * s):
+            self.text("TAP TO ADJUST", "mono", 11, DIM, (track.right - int(34 * s), track.centery), "midright",
+                      track=1)
         self.slider_rects[name] = track
 
     def build_content(self, width):
@@ -1267,10 +1487,16 @@ class Launcher:
         shade.fill((0, 0, 0, 170))
         self.screen.blit(shade, (0, 0))
         title, buttons = self.modal
+        title, *body = title.split("\n")
         bw = int(min(self.W - 40 * s, 420 * s))
         bh = int(64 * s)
         gap = int(10 * s)
-        h = int(70 * s) + len(buttons) * (bh + gap) + int(10 * s)
+        body_lines = []
+        for para in body:
+            body_lines += self.wrap2(para, "sans", 18, bw - 40 * s) if para else [""]
+        bl = int(28 * s)
+        h = int(70 * s) + len(body_lines) * bl + (int(12 * s) if body_lines else 0) + \
+            len(buttons) * (bh + gap) + int(10 * s)
         box = pg.Rect(0, 0, bw, h)
         box.center = (self.W // 2, self.H // 2)
         self.hit(pg.Rect(0, 0, self.W, self.H), self.close_modal, key="modal-bg")
@@ -1278,7 +1504,13 @@ class Launcher:
         self.panel(box)
         self.text(self.fit(title, "bold", 22, bw - 30 * s), "bold", 22, TEXT,
                   (box.centerx, box.top + int(36 * s)), "center")
-        y = box.top + int(70 * s)
+        y = box.top + int(62 * s)
+        for line in body_lines:
+            big = line.strip().isdigit()
+            self.text(line, "mono" if big else "sans", 30 if big else 18, ACCENT if big else DIM,
+                      (box.centerx, y), "midtop", track=6 if big else 0)
+            y += bl if not big else int(44 * s)
+        y += int(12 * s) if body_lines else int(8 * s)
         for label, cb, col in buttons:
             br = pg.Rect(box.left + int(16 * s), y, bw - int(32 * s), bh)
             key = "modal:" + label
@@ -1362,12 +1594,797 @@ class Launcher:
         self.dirty = True
 
     def open_wifi(self):
-        # like any app: open it on the app workspace, or it stays hidden behind us
+        self.open_page("wifi")
+
+    # -- Wi-Fi page (Settings › Wi-Fi)
+
+    def wifi_backend(self):
+        if getattr(self, "wb", None) is None:
+            if self.args.demo:
+                self.wb = DemoWifi()
+            else:
+                mod = load_wifi()
+                self.wb = mod.Wifi() if mod else None
+            self.wscan_busy, self.wscan_t, self.wfull_t, self.wres_t = False, 0, 0, time.time()
+            self.wentry = None
+        return self.wb
+
+    def wifi_scan(self, scan=True):
+        wb = self.wifi_backend()
+        if wb is None or self.wscan_busy:
+            return
+        self.wscan_busy = True
+        if scan:
+            self.wfull_t = time.monotonic()
+
+        def work():
+            try:
+                wb.refresh(scan=scan)
+            except Exception:
+                pass
+            finally:
+                self.wscan_busy = False
+                self.wscan_t = time.monotonic()
+                self.dirty = True
+        if self.args.screenshot:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+        self.dirty = True
+
+    def wifi_poll(self):
+        """Called from the main loop while the Wi-Fi page is open."""
+        wb = self.wifi_backend()
+        if wb is None:
+            return
+        now = time.monotonic()
+        if not self.wscan_busy and now - self.wscan_t > 5 and self.sstate.get("wifi"):
+            self.wifi_scan(scan=now - self.wfull_t > 30)
+        if wb.result and wb.result_t > self.wres_t:
+            self.wres_t = wb.result_t
+            self.say(wb.result[1])
+            self.read_settings_state()
+            self.t_slow = 0
+        if wb.busy or self.wscan_busy:
+            self.dirty = True
+
+    def wifi_radio(self):
+        self.set_radio("wlan", not self.sstate["wifi"])
+        self.wscan_t = 0
+        self.wfull_t = 0
+
+    def wifi_tap(self, n, saved, connected):
+        wb = self.wb
+        if wb.busy:
+            self.say("WAIT: STILL CONNECTING")
+        elif connected:
+            self.wifi_menu(n, saved, connected)
+        elif n.get("signal") is None:
+            self.wifi_menu(n, saved, connected)
+        elif n.get("eap"):
+            self.say("ENTERPRISE (EAP) NETWORKS ARE NOT SUPPORTED")
+        elif saved or not n["secure"]:
+            self.wifi_connect(n["ssid"], None)
+        else:
+            self.wentry = {"mode": "password", "target": n, "text": "", "show": False, "kb": "abc"}
+            self.dirty = True
+
+    def wifi_menu(self, n, saved, connected):
+        btns = []
+        if not connected and n.get("signal") is not None and not n.get("eap"):
+            btns.append(("CONNECT", lambda: (self.close_modal(), self.wifi_tap(n, saved, False)), ACCENT))
+        if saved:
+            btns.append(("FORGET THIS NETWORK", lambda: self.wifi_forget(n["ssid"]), ALERT))
+        btns.append(("CANCEL", self.close_modal, DIM))
+        self.modal = (n["ssid"], btns)
+        self.dirty = True
+
+    def wifi_connect(self, ssid, pw, hidden=False):
+        wb = self.wb
+        if self.args.demo:
+            self.say("CONNECTING TO " + ssid.upper())
+            return
+        wb.busy = "CONNECTING TO %s" % ssid.upper()
+        threading.Thread(target=wb.connect, args=(ssid, pw, hidden), daemon=True).start()
+        self.dirty = True
+
+    def wifi_forget(self, ssid):
+        self.close_modal()
         if not self.args.demo:
-            if not (self.watcher and self.watcher.alive):
-                swaymsg(f"workspace {APP_WS}")
-            self.launched_t = time.monotonic()
-        spawn(["sh", "-c", "pkill -f n564-wifi || n564-wifi"])
+            threading.Thread(target=self.wb.forget, args=(ssid,), daemon=True).start()
+        self.say("FORGOT " + ssid.upper())
+
+    def wifi_hidden(self):
+        self.wentry = {"mode": "hidden", "target": None, "text": "", "show": True, "kb": "abc"}
+        self.dirty = True
+
+    def wifi_submit(self):
+        e = self.wentry
+        need = 1 if e["mode"] == "hidden" else 8
+        if len(e["text"]) < need:
+            return
+        if e["mode"] == "hidden":
+            ssid = e["text"]
+            self.wentry = {"mode": "password", "target": {"ssid": ssid, "secure": True, "hidden": True},
+                           "text": "", "show": False, "kb": "abc", "open_ok": True}
+            self.dirty = True
+            return
+        t = e["target"]
+        self.wentry = None
+        self.wifi_connect(t["ssid"], e["text"], hidden=t.get("hidden", False))
+
+    def wifi_open_network(self):
+        """Hidden network without a password."""
+        t = self.wentry["target"]
+        self.wentry = None
+        self.wifi_connect(t["ssid"], None, hidden=True)
+
+    def wifi_type(self, c):
+        e = self.wentry
+        if len(e["text"]) < 63:
+            e["text"] += c
+        if e["kb"] == "ABC":
+            e["kb"] = "abc"
+        self.dirty = True
+
+    def set_ucfg(self, key, value):
+        self.ucfg_set(key, value)
+        self.dirty = True
+
+    # -- software updates (Settings › Software updates)
+
+    def upd_data(self):
+        if self.args.demo:
+            return ({"checked": time.time() - 3 * 3600, "error": None, "packages": [
+                {"name": n, "old": "1.0-1", "new": "1.0-1+deb13u1", "security": sec, "held": False}
+                for n, sec in (("openssl", True), ("libssl3t64", True), ("tzdata", False), ("mesa-vulkan-drivers", False),
+                               ("libgbm1", False), ("sudo", True))]},
+                    {"state": "running", "done": 7, "total": 12, "current": "SETTING UP tzdata", "count": 6}
+                    if self.args.page == "updates-run" else {})
+        try:
+            lst = json.loads(read(UPD_LIST) or "{}")
+        except ValueError:
+            lst = {}
+        try:
+            st = json.loads(read(UPD_STATUS) or "{}")
+        except ValueError:
+            st = {}
+        return lst, st
+
+    def upd_summary(self):
+        lst, st = self.upd_data()
+        if st.get("state") == "running":
+            return "installing"
+        if not lst.get("checked"):
+            return "not checked"
+        n = len([p for p in lst.get("packages", []) if not p.get("held")])
+        return ("%d available" % n) if n else "up to date"
+
+    def upd_check(self):
+        if getattr(self, "upd_busy", False):
+            return
+        self.upd_busy = True
+
+        def work():
+            try:
+                if not self.args.demo:
+                    subprocess.run(["sudo", "-n", HELPER, "updates", "check"], capture_output=True, timeout=900)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                self.upd_busy = False
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+        self.dirty = True
+
+    def upd_install_ask(self):
+        lst, _ = self.upd_data()
+        n = len([p for p in lst.get("packages", []) if not p.get("held")])
+        cap, chg = battery()
+        if cap is not None and cap < 40 and not chg:
+            self.say("CHARGE TO 40 % OR PLUG IN FIRST")
+            return
+        self.modal = ("INSTALL %d UPDATES?\nKeep the tablet on and connected to Wi-Fi. Apps keep running; "
+                      "a restart may be needed afterwards." % n,
+                      [("INSTALL", self.upd_install, ACCENT), ("CANCEL", self.close_modal, DIM)])
+        self.dirty = True
+
+    def upd_install(self):
+        self.close_modal()
+        if self.helper("updates", "install"):
+            self.upd_started = time.time()
+            self.say("INSTALLING UPDATES")
+
+    def upd_rows(self):
+        lst, st = self.upd_data()
+        rows = []
+        state = st.get("state")
+        if state == "running":
+            rows.append(("wbusy", "%s  %d/%d" % (st.get("current") or "STARTING", st.get("done", 0),
+                                                 st.get("total", 0))))
+        elif state in ("done", "failed") and st.get("finished", 0) > time.time() - 6 * 3600:
+            if state == "failed":
+                rows.append(("note", "The last install did not finish: %s. Tap Install again; "
+                                     "it carries on where it stopped." % (st.get("error") or "?")))
+            else:
+                rows.append(("note", "Installed %d updates at %s.%s" % (
+                    st.get("count", 0), time.strftime("%H:%M", time.localtime(st["finished"])),
+                    " Restart the tablet to finish." if st.get("restart") else "")))
+                if st.get("restart"):
+                    rows.append(("nav", "Restart now", "", lambda: self.power("reboot")))
+        if getattr(self, "upd_busy", False):
+            rows.append(("wbusy", "CHECKING FOR UPDATES"))
+        chk = lst.get("checked")
+        rows.append(("info", "Last checked", _ago(chk) if chk else "never"))
+        if lst.get("error"):
+            rows.append(("note", "Could not check: %s" % lst["error"]))
+        pk = [p for p in lst.get("packages", []) if not p.get("held")]
+        held = [p for p in lst.get("packages", []) if p.get("held")]
+        if chk and not pk:
+            rows.append(("note", "Everything is up to date."))
+        if pk:
+            sec = sum(1 for p in pk if p.get("security"))
+            rows.append(("section", "%d UPDATES%s" % (len(pk), (" · %d SECURITY" % sec) if sec else "")))
+            if state != "running":
+                rows.append(("nav", "Install %d updates" % len(pk), "", self.upd_install_ask))
+            for p in pk[:40]:
+                rows.append(("info", p["name"] + ("  (security)" if p.get("security") else ""), p["new"]))
+            if len(pk) > 40:
+                rows.append(("note", "and %d more" % (len(pk) - 40)))
+        if held:
+            rows.append(("note", "Not installed here: %s (the N564 boots its own kernel)." %
+                         ", ".join(p["name"] for p in held[:4])))
+        rows.append(("section", "MORE"))
+        rows.append(("nav", "Check now", "", self.upd_check))
+        rows.append(("note", "Only Debian 13 security and stable fixes: nothing is removed, no new release. "
+                             "The kernel and the N564 tools come from the n564-linux update."))
+        return rows
+
+    # -- screen lock
+
+    def lock_now(self):
+        if not lock_enabled() or self.locked:
+            return
+        self.locked = True
+        self.lock_entry, self.lock_msg = "", ""
+        self.modal, self.page, self.page_stack, self.pinflow = None, None, [], None
+        self.slider = None
+        if not self.args.demo and not self.args.windowed:
+            try:
+                ws = json.loads(run(["swaymsg", "-t", "get_workspaces", "-r"], 2.0))
+                cur = next((w["name"] for w in ws if w.get("focused")), None)
+            except (ValueError, TypeError):
+                cur = None
+            self.prev_ws = cur if cur and cur != HOME_WS else None
+            swaymsg(f"workspace {HOME_WS}")
+            swaymsg(f"[pid={os.getpid()}] fullscreen enable")
+            swaymsg('mode "n564-lock"')
+        self.dirty = True
+
+    def unlock(self):
+        self.locked = False
+        self.lock_entry, self.lock_msg, self.lock_fail = "", "", 0
+        if not self.args.demo and not self.args.windowed:
+            swaymsg("mode default")
+            if self.prev_ws:
+                swaymsg(f"workspace {self.prev_ws}")
+        self.prev_ws = None
+        self.dirty = True
+
+    def lock_wait(self):
+        return max(0, int(self.lock_until - time.monotonic() + 0.99))
+
+    def pin_failed(self):
+        self.lock_fail += 1
+        if self.lock_fail % 5 == 0:
+            self.lock_until = time.monotonic() + min(600, 30 * 2 ** (self.lock_fail // 5 - 1))
+        return "WRONG PIN"
+
+    def lock_key(self, k):
+        if self.lock_wait():
+            return
+        if k == "del":
+            self.lock_entry = self.lock_entry[:-1]
+        elif k == "ok":
+            self.lock_try()
+        elif len(self.lock_entry) < 8:
+            self.lock_entry += k
+            self.lock_msg = ""
+            if len(self.lock_entry) == pin_len():
+                self.lock_try()
+        self.dirty = True
+
+    def lock_try(self):
+        if not self.lock_entry:
+            return
+        if pin_check(self.lock_entry):
+            self.unlock()
+        else:
+            self.lock_msg = self.pin_failed()
+            self.lock_entry = ""
+
+    def draw_keypad(self, area, on_key, prefix, ok_label="OK"):
+        """3 x 4 digit keypad filling `area` (keys at most 96 px tall)."""
+        pg, s = self.pg, self.s
+        gap = int(10 * s)
+        kh = int(min(88 * s, (area.height - 3 * gap) / 4))
+        kw = int(min(150 * s, (area.width - 2 * gap) / 3))
+        left = area.centerx - (3 * kw + 2 * gap) // 2
+        top = area.bottom - (4 * kh + 3 * gap)
+        keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "del", "0", "ok"]
+        for i, k in enumerate(keys):
+            r = pg.Rect(left + (i % 3) * (kw + gap), top + (i // 3) * (kh + gap), kw, kh)
+            key = prefix + k
+            ok = k == "ok"
+            pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else (ACCENT if ok else PANEL), r)
+            pg.draw.rect(self.screen, ACCENT if ok else LINE, r, 1)
+            if k == "del":
+                self.text("DEL", "mono", 15, TEXT, r.center, "center", track=2)
+            elif ok:
+                self.text(ok_label, "mono", 16, BG, r.center, "center", track=2)
+            else:
+                self.text(k, "sans", 34, TEXT, r.center, "center")
+            self.hit(r, lambda k=k: on_key(k), key=key)
+        return top
+
+    def draw_pin_dots(self, cx, cy, n, total=None, color=TEXT):
+        pg, s = self.pg, self.s
+        total = max(n, total or 4)
+        r = int(8 * s)
+        gap = int(26 * s)
+        x0 = cx - (total - 1) * gap // 2
+        for i in range(total):
+            c = (x0 + i * gap, cy)
+            if i < n:
+                pg.draw.circle(self.screen, color, c, r)
+            else:
+                pg.draw.circle(self.screen, LINE, c, r, max(2, int(2 * s)))
+
+    def draw_lock_screen(self):
+        pg, s = self.pg, self.s
+        self.screen.fill(BG)
+        land = self.W > self.H
+        left = pg.Rect(0, 0, self.W // 2 if land else self.W, self.H if land else int(self.H * 0.42))
+        now = time.localtime()
+        self.text(time.strftime(self.clock_fmt(), now).lstrip("0") if not self.ucfg.get("clock_24h", True)
+                  else time.strftime("%H:%M", now), "bold", 84, TEXT,
+                  (left.centerx, left.top + left.height * 0.36), "center")
+        self.text(time.strftime("%A %d %B", now).upper(), "mono", 15, DIM,
+                  (left.centerx, left.top + left.height * 0.36 + int(62 * s)), "center", track=2)
+        b = battery() if not self.args.demo else (76, False)
+        if b and b[0] is not None:
+            self.text("BATTERY %d %%%s" % (b[0], "  ·  CHARGING" if b[1] else ""), "mono", 13,
+                      WARN if b[0] <= 20 and not b[1] else DIM,
+                      (left.centerx, left.top + left.height * 0.36 + int(92 * s)), "center", track=1)
+        right = pg.Rect(self.W // 2, 0, self.W // 2, self.H) if land else \
+            pg.Rect(0, left.bottom, self.W, self.H - left.bottom)
+        wait = self.lock_wait()
+        msg = ("TRY AGAIN IN %d S" % wait) if wait else (self.lock_msg or "ENTER PIN")
+        self.text(msg, "mono", 15, ALERT if (wait or self.lock_msg) else TEXT,
+                  (right.centerx, right.top + int(30 * s)), "center", track=2)
+        self.draw_pin_dots(right.centerx, right.top + int(72 * s), len(self.lock_entry), pin_len(),
+                           ALERT if self.lock_msg else ACCENT)
+        pad = pg.Rect(right.left + int(20 * s), right.top + int(110 * s), right.width - int(40 * s),
+                      right.height - int(130 * s))
+        self.draw_keypad(pad, self.lock_key, "lock:")
+
+    # PIN set / change / remove (Settings › Screen lock)
+
+    def start_pinflow(self, mode):
+        self.pinflow = {"mode": mode, "step": "new" if mode == "enable" else "current",
+                        "entry": "", "first": None, "msg": ""}
+        self.open_page("lockpin")
+
+    def pin_key(self, k):
+        f = self.pinflow
+        if self.lock_wait() and f["step"] == "current":
+            return
+        if k == "del":
+            f["entry"] = f["entry"][:-1]
+        elif k != "ok":
+            if len(f["entry"]) < 8:
+                f["entry"] += k
+                f["msg"] = ""
+        else:
+            self.pin_next()
+        self.dirty = True
+
+    def pin_next(self):
+        f = self.pinflow
+        e = f["entry"]
+        f["entry"] = ""
+        if f["step"] == "current":
+            if not pin_check(e):
+                f["msg"] = self.pin_failed()
+                return
+            self.lock_fail = 0
+            if f["mode"] == "disable":
+                try:
+                    os.remove(LOCK_FILE)
+                except OSError:
+                    pass
+                self.say("SCREEN LOCK OFF")
+                self.pinflow = None
+                self.page_back()
+                return
+            f["step"] = "new"
+        elif f["step"] == "new":
+            if not 4 <= len(e) <= 8:
+                f["msg"] = "USE 4 TO 8 DIGITS"
+                return
+            f["first"], f["step"] = e, "confirm"
+        elif f["step"] == "confirm":
+            if e != f["first"]:
+                f["msg"], f["step"], f["first"] = "THEY DID NOT MATCH · AGAIN", "new", None
+                return
+            try:
+                pin_set(e)
+            except OSError:
+                self.say("COULD NOT SAVE THE PIN")
+                return
+            self.say("SCREEN LOCK ON" if f["mode"] == "enable" else "PIN CHANGED")
+            self.pinflow = None
+            self.page_back()
+
+    def draw_pinflow(self, area):
+        f, s = self.pinflow, self.s
+        prompt = {"current": "ENTER YOUR CURRENT PIN", "new": "CHOOSE A PIN (4 TO 8 DIGITS)",
+                  "confirm": "ENTER THE NEW PIN AGAIN"}[f["step"]]
+        wait = self.lock_wait() if f["step"] == "current" else 0
+        self.text(prompt, "mono", 15, TEXT, (area.centerx, area.top + int(30 * s)), "center", track=2)
+        self.draw_pin_dots(area.centerx, area.top + int(76 * s), len(f["entry"]),
+                           pin_len() if f["step"] == "current" else 4, ACCENT)
+        msg = ("TRY AGAIN IN %d S" % wait) if wait else f["msg"]
+        if msg:
+            self.text(msg, "mono", 13, ALERT, (area.centerx, area.top + int(112 * s)), "center", track=1)
+        if f["step"] != "current" and f["mode"] == "enable":
+            self.text("Asked for whenever the screen turns on.", "sans", 16, DIM,
+                      (area.centerx, area.top + int(140 * s)), "center")
+        pad = self.pg.Rect(area.left, area.top + int(170 * s), area.width, area.height - int(170 * s))
+        self.draw_keypad(pad, self.pin_key, "pin:", "NEXT" if f["step"] == "new" else "OK")
+
+    # -- Bluetooth page (Settings › Bluetooth)
+
+    def bt_backend(self):
+        if getattr(self, "bt", None) is None:
+            if self.args.demo:
+                self.bt = DemoBluetooth()
+            else:
+                mod = load_bluetooth()
+                self.bt = mod.Bluetooth() if mod else None
+            self.bt_busy_refresh, self.bt_t, self.bt_res_t, self.bt_prompt_shown = False, 0, time.time(), None
+        return self.bt
+
+    def bt_summary(self):
+        if not self.sstate.get("bt"):
+            return "off"
+        bt = getattr(self, "bt", None)
+        if bt and not bt.error:
+            conn = [d["name"] for d in bt.paired() if d["connected"]]
+            if conn:
+                return conn[0] + (" +%d" % (len(conn) - 1) if len(conn) > 1 else "")
+        return "on"
+
+    def bt_thread(self, fn, *a):
+        if self.args.screenshot:
+            fn(*a)
+        else:
+            threading.Thread(target=fn, args=a, daemon=True).start()
+        self.dirty = True
+
+    def bt_refresh(self):
+        bt = self.bt_backend()
+        if bt is None or self.bt_busy_refresh:
+            return
+        self.bt_busy_refresh = True
+
+        def work():
+            try:
+                bt.refresh()
+            except Exception:
+                pass
+            finally:
+                self.bt_busy_refresh = False
+                self.bt_t = time.monotonic()
+                self.dirty = True
+        self.bt_thread(work)
+
+    def bt_scan(self):
+        bt = self.bt_backend()
+        if bt is None or bt.scanning or not self.sstate.get("bt") or self.args.demo:
+            return
+        bt.scanning = True
+        self.bt_thread(bt.scan, 25)
+
+    def bt_poll(self):
+        bt = self.bt_backend()
+        if bt is None:
+            return
+        now = time.monotonic()
+        if now - self.bt_t > (2 if bt.scanning or bt.busy else 6):
+            self.bt_refresh()
+        if bt.result and bt.result_t > self.bt_res_t:
+            self.bt_res_t = bt.result_t
+            self.say(bt.result[1])
+        pr = bt.prompt
+        if pr and pr != self.bt_prompt_shown:
+            self.bt_prompt_shown = pr
+            kind, code, name = pr
+            if kind == "confirm":
+                self.modal = ("PAIR WITH %s?\nCheck that %s shows this code:\n%s" % (name.upper(), name, code),
+                              [("YES, IT MATCHES", lambda: self.bt_answer(True), ACCENT),
+                               ("NO", lambda: self.bt_answer(False), DIM)])
+            else:
+                self.modal = ("PAIR WITH %s\nType this code on %s, then press Enter:\n%s" % (name.upper(), name, code),
+                              [("CANCEL", self.bt_cancel, DIM)])
+        elif not pr and self.bt_prompt_shown:
+            self.bt_prompt_shown = None
+            if self.modal and self.modal[0].startswith("PAIR WITH"):
+                self.modal = None
+        if bt.busy or bt.scanning or bt.prompt:
+            self.dirty = True
+
+    def bt_answer(self, yes):
+        self.bt.answer(yes)
+        self.modal = None
+        self.dirty = True
+
+    def bt_cancel(self):
+        self.bt.cancel = True
+        self.modal = None
+        self.dirty = True
+
+    def bt_power(self):
+        on = not self.sstate.get("bt")
+        self.set_radio("bluetooth", on)
+        self.bt_t = 0
+        if on:
+            self.bt_scan()
+
+    def bt_tap(self, d):
+        bt = self.bt
+        if bt.busy:
+            self.say("WAIT: " + bt.busy)
+        elif not d["paired"]:
+            self.bt_thread(bt.pair, d["mac"], d["name"])
+        elif d["connected"]:
+            self.bt_menu(d)
+        else:
+            self.bt_thread(bt.connect, d["mac"], d["name"])
+
+    def bt_menu(self, d):
+        bt = self.bt
+        btns = []
+        if d["connected"]:
+            btns.append(("DISCONNECT", lambda: (self.close_modal(), self.bt_thread(bt.disconnect, d["mac"], d["name"])),
+                         TEXT))
+        else:
+            btns.append(("CONNECT", lambda: (self.close_modal(), self.bt_thread(bt.connect, d["mac"], d["name"])),
+                         ACCENT))
+        btns.append(("FORGET THIS DEVICE", lambda: (self.close_modal(), self.bt_thread(bt.forget, d["mac"], d["name"])),
+                     ALERT))
+        btns.append(("CANCEL", self.close_modal, DIM))
+        sub = d["kind"].lower() + (", battery %d%%" % d["battery"] if d.get("battery") is not None else "")
+        self.modal = ("%s\n%s" % (d["name"], sub.capitalize()), btns)
+        self.dirty = True
+
+    def bt_rows(self):
+        st = self.sstate
+        bt = self.bt_backend()
+        rows = [("toggle", "Bluetooth", "on" if st.get("bt") else "off", st.get("bt"), self.bt_power)]
+        if not st.get("bt"):
+            rows.append(("note", "Bluetooth is off. Turn it on for headphones, speakers, keyboards and mice."))
+            return rows
+        err = "no-bluez" if bt is None else bt.error
+        if err:
+            rows.append(("note", {
+                "no-bluez": "BlueZ is not installed:  sudo apt install bluez",
+                "no-daemon": "The Bluetooth service is not running:  sudo systemctl restart bluetooth",
+                "no-controller": "No Bluetooth controller yet. It needs n564-bt-addr (its address) at boot; "
+                                 "try:  sudo systemctl restart n564-bt-addr bluetooth",
+                "denied": "This user may not use Bluetooth. Once:  sudo usermod -aG bluetooth $USER, "
+                          "then restart the tablet."}.get(err, err)))
+            return rows
+        if not bt.controller and not self.args.demo:
+            rows.append(("note", "Looking…"))
+            return rows
+        if bt.busy:
+            rows.append(("wbusy", bt.busy))
+        mine = bt.paired()
+        rows.append(("section", "MY DEVICES"))
+        if not mine:
+            rows.append(("note", "None yet. Put a device in pairing mode, then tap it below."))
+        for d in mine:
+            rows.append(("bt", d))
+        rows.append(("section", "AVAILABLE" + ("  ·  SCANNING" if bt.scanning else "")))
+        avail = bt.available()
+        if not avail:
+            rows.append(("note", "Looking for devices… Put yours in pairing mode." if bt.scanning
+                         else "Nothing found. Put the device in pairing mode and scan again."))
+        for d in avail[:25]:
+            rows.append(("bt", d))
+        rows.append(("section", "MORE"))
+        rows.append(("nav", "Scan again", "scanning" if bt.scanning else "", self.bt_scan))
+        c = bt.controller
+        if c.get("name"):
+            rows.append(("info", "This tablet", c["name"]))
+        rows.append(("note", "Headphones and speakers play the tablet's sound as soon as they connect."))
+        return rows
+
+    def wifi_rows(self):
+        st = self.sstate
+        wb = self.wifi_backend()
+        rows = [("toggle", "Wi-Fi", "on" if st.get("wifi") else "off", st.get("wifi"), self.wifi_radio)]
+        if not st.get("wifi"):
+            rows.append(("note", "Wi-Fi is off. Turn it on to see the networks around you."))
+            return rows
+        if wb is None or wb.error:
+            if wb is not None and wb.error == "relogin":
+                rows.append(("note", "Wi-Fi settings work after the next restart: this user was just "
+                                     "given access to Wi-Fi."))
+                rows.append(("nav", "Restart now", "", lambda: self.power("reboot")))
+            elif wb is not None and not wb.networks and not wb.saved and not getattr(self, "wscan_t", 0):
+                rows.append(("note", "Looking…"))
+            else:
+                why = getattr(wb, "error_text", "") if wb else "n564-wifi is missing"
+                rows.append(("note", "The desktop cannot control Wi-Fi (%s). Once, in Terminal:  "
+                                     "sudo n564-wifi --setup, then restart." % why))
+            return rows
+        with wb.lock:
+            nets, saved, status = list(wb.networks), dict(wb.saved), dict(wb.status)
+        cur = status.get("ssid") if status.get("wpa_state") == "COMPLETED" else None
+        if wb.busy:
+            rows.append(("wbusy", wb.busy))
+        if cur:
+            rows.append(("section", "CONNECTED"))
+            n = next((x for x in nets if x["ssid"] == cur),
+                     {"ssid": cur, "signal": -60, "secure": True, "eap": False, "freq": 0})
+            rows.append(("net", n, cur in saved, True))
+            rows.append(("info", "IP address", status.get("ip_address", "getting one…")))
+        others = [x for x in nets if x["ssid"] != cur]
+        rows.append(("section", "NETWORKS" + ("  ·  SCANNING" if self.wscan_busy else "")))
+        if not others:
+            rows.append(("note", "Looking for networks…" if self.wscan_busy or not self.wscan_t
+                         else "No other networks found."))
+        for n in others:
+            rows.append(("net", n, n["ssid"] in saved, False))
+        away = sorted(k for k in saved if k != cur and k not in {x["ssid"] for x in nets})
+        if away:
+            rows.append(("section", "SAVED, NOT IN RANGE"))
+            for k in away:
+                rows.append(("net", {"ssid": k, "signal": None, "secure": True, "eap": False, "freq": 0},
+                             True, False))
+        rows.append(("section", "MORE"))
+        rows.append(("nav", "Scan again", "", lambda: self.wifi_scan(True)))
+        rows.append(("nav", "Join a hidden network", "", self.wifi_hidden))
+        return rows
+
+    def draw_signal(self, right, cy, dbm, color):
+        pg, s = self.pg, self.s
+        lvl = 0 if dbm is None else (4 if dbm > -55 else 3 if dbm > -65 else 2 if dbm > -75 else 1)
+        bw, gap = max(3, int(6 * s)), max(2, int(4 * s))
+        x = right - 4 * bw - 3 * gap
+        base = cy + int(13 * s)
+        for i in range(4):
+            h = int((8 + i * 6) * s)
+            pg.draw.rect(self.screen, color if i < lvl else LINE, (x + i * (bw + gap), base - h, bw, h))
+        return x
+
+    def draw_padlock(self, cx, cy, color):
+        pg, s = self.pg, self.s
+        w, h = int(14 * s), int(11 * s)
+        body = pg.Rect(0, 0, w, h)
+        body.midtop = (cx, cy - int(1 * s))
+        pg.draw.rect(self.screen, color, body, border_radius=max(1, int(2 * s)))
+        r = pg.Rect(0, 0, int(10 * s), int(14 * s))
+        r.midbottom = (cx, body.top + int(6 * s))
+        pg.draw.arc(self.screen, color, r, 0, math.pi, max(2, int(2.5 * s)))
+
+    def kbtn(self, r, label, cb, key, col=TEXT, fill=BG, border=LINE, size=16, font="mono"):
+        r = self.pg.Rect(r)
+        self.pg.draw.rect(self.screen, PANEL_HI if self.pressed(key) else fill, r)
+        if border:
+            self.pg.draw.rect(self.screen, border, r, 1)
+        self.text(label, font, size, col, r.center, "center", track=1 if font == "mono" else 0)
+        self.hit(r, cb, key=key)
+
+    def draw_wifi_entry(self, area):
+        pg, s, e = self.pg, self.s, self.wentry
+        hidden = e["mode"] == "hidden"
+        x = area.left + int(10 * s)
+        title = "Hidden network" if hidden else e["target"]["ssid"]
+        self.text(self.fit(title, "bold", 24, area.width - 20 * s), "bold", 24, TEXT, (x, area.top + int(6 * s)))
+        self.text("NETWORK NAME (CASE SENSITIVE)" if hidden else "PASSWORD", "mono", 12, DIM,
+                  (x, area.top + int(46 * s)), track=2)
+        field = pg.Rect(area.left, area.top + int(70 * s), area.width, int(62 * s))
+        pg.draw.rect(self.screen, BG, field)
+        pg.draw.rect(self.screen, ACCENT, field, 1)
+        shown = e["text"] if e["show"] else "•" * len(e["text"])
+        f = self.font("sans", 22)
+        room = field.width - int(36 * s)
+        while shown and f.size(shown)[0] > room:
+            shown = shown[1:]                        # keep the end (where you type) in view
+        t = self.text(shown, "sans", 22, TEXT, (field.left + int(14 * s), field.centery), "midleft") \
+            if shown else pg.Rect(field.left + int(14 * s), field.centery, 0, 0)
+        if int(time.monotonic() * 2) % 2 == 0 or self.args.screenshot:
+            pg.draw.line(self.screen, ACCENT, (t.right + int(3 * s), field.top + int(14 * s)),
+                         (t.right + int(3 * s), field.bottom - int(14 * s)), max(2, int(2 * s)))
+        need = 1 if hidden else 8
+        ok = len(e["text"]) >= need
+        y = field.bottom + int(12 * s)
+        gap = int(8 * s)
+        bw = (area.width - 2 * gap) // 3
+        bh = int(56 * s)
+        self.kbtn((area.left, y, bw, bh), "CANCEL", self.wifi_cancel, "we-cancel", DIM)
+        if not hidden:
+            if e.get("open_ok") and not e["text"]:
+                self.kbtn((area.left + bw + gap, y, bw, bh), "NO PASSWORD", self.wifi_open_network,
+                          "we-open", TEXT, size=13)
+            else:
+                self.kbtn((area.left + bw + gap, y, bw, bh), "HIDE" if e["show"] else "SHOW",
+                          lambda: (e.__setitem__("show", not e["show"]), setattr(self, "dirty", True)),
+                          "we-show", TEXT)
+        self.kbtn((area.right - bw, y, bw, bh), "NEXT" if hidden else "CONNECT",
+                  self.wifi_submit if ok else (lambda: None), "we-ok", BG if ok else DIM,
+                  fill=ACCENT if ok else BG, border=ACCENT if ok else LINE)
+        if not hidden and 0 < len(e["text"]) < 8:
+            self.text("AT LEAST 8 CHARACTERS", "mono", 11, WARN, (x, y + bh + int(10 * s)), track=1)
+        self.draw_keyboard(y + bh + int(34 * s))
+
+    def wifi_cancel(self):
+        self.wentry = None
+        self.dirty = True
+
+    WKB = {"abc": ["qwertyuiop", "asdfghjkl", "zxcvbnm"],
+           "ABC": ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"],
+           "123": ["1234567890", "@#$%&*-+()", "!\"':;/?,"],
+           "sym": ["[]{}<>^~`|", "\\_=€£¥•.,", "?!'\"/:;"]}
+
+    def draw_keyboard(self, min_top):
+        """On-screen keyboard for the Wi-Fi password (drawn here: the system
+        keyboard can be hidden behind full-screen windows)."""
+        pg, s, e = self.pg, self.s, self.wentry
+        gap = max(4, int(6 * s))
+        kh = int(min(64 * s, (self.H - min_top - self.pad - 3 * gap) / 4))
+        kh = max(int(40 * s), kh)
+        top = self.H - self.pad - 4 * kh - 3 * gap
+        width = min(self.W - 2 * self.pad, int(kh * 10 * 1.25))
+        left = (self.W - width) // 2
+        pg.draw.rect(self.screen, PANEL, (0, top - int(10 * s), self.W, self.H - top + int(10 * s)))
+        pg.draw.line(self.screen, LINE, (0, top - int(10 * s)), (self.W, top - int(10 * s)))
+        kw = (width - 9 * gap) / 10
+        y = top
+        for i, row in enumerate(self.WKB[e["kb"]]):
+            extra = i == 2
+            w = (len(row) + (3 if extra else 0)) * kw + (len(row) - 1 + (2 if extra else 0)) * gap
+            x = left + (width - w) / 2
+            if extra:
+                lab = {"abc": "SHIFT", "ABC": "SHIFT", "123": "#+=", "sym": "123"}[e["kb"]]
+                nxt = {"abc": "ABC", "ABC": "abc", "123": "sym", "sym": "123"}[e["kb"]]
+                self.kbtn((x, y, kw * 1.5, kh), lab, lambda n=nxt: (e.__setitem__("kb", n),
+                                                                   setattr(self, "dirty", True)),
+                          "kb-shift", BG if e["kb"] == "ABC" else TEXT, fill=ACCENT if e["kb"] == "ABC" else BG,
+                          size=11)
+                x += kw * 1.5 + gap
+            for ch in row:
+                self.kbtn((x, y, kw, kh), ch, lambda c=ch: self.wifi_type(c), "kb:" + ch, TEXT, size=20,
+                          font="sans")
+                x += kw + gap
+            if extra:
+                self.kbtn((x, y, kw * 1.5, kh), "DEL", self.wifi_del, "kb-del", TEXT, size=11)
+            y += kh + gap
+        w1 = kw * 2 + gap
+        self.kbtn((left, y, w1, kh), "ABC" if e["kb"] in ("123", "sym") else "123",
+                  lambda: (e.__setitem__("kb", "abc" if e["kb"] in ("123", "sym") else "123"),
+                           setattr(self, "dirty", True)), "kb-mode", TEXT, size=12)
+        self.kbtn((left + w1 + gap, y, width - 2 * (w1 + gap), kh), "SPACE", lambda: self.wifi_type(" "),
+                  "kb-space", DIM, size=12)
+        self.kbtn((left + width - w1, y, w1, kh), "OK", self.wifi_submit, "kb-ok", BG, fill=ACCENT,
+                  border=ACCENT, size=13)
+
+    def wifi_del(self):
+        self.wentry["text"] = self.wentry["text"][:-1]
+        self.dirty = True
 
     def toggle_rotation(self):
         if self.args.demo:
@@ -1439,12 +2456,10 @@ class Launcher:
                 if self.auto_bl and not os.path.exists(BL_MANUAL):
                     open(BL_MANUAL, "w").close()      # dragging takes over from auto
                     self.bl_manual = True
-                if final:
-                    # also records the level that n564-backlight on restores after idle
-                    if not spawn(["n564-backlight", "set", str(brightness_raw(v))]):
-                        brightness_set(v)
-                else:
-                    brightness_set(v)
+                if self.blw is None:
+                    self.blw = BacklightWriter()
+                    self.blw.start()
+                self.blw.set(v, final)          # written once the finger settles or lifts
         self.dirty = True
 
     # -- settings page ------------------------------------------------------
@@ -1487,7 +2502,7 @@ class Launcher:
         """Everything the Settings page shows (read when it opens and every few s)."""
         st = {}
         if self.args.demo:
-            st.update(wifi=True, bt=False, lowpower=False, tz="America/Los_Angeles",
+            st.update(wifi=True, bt=True, lowpower=False, tz="America/Los_Angeles",
                       clock_src="GPS, 2 min ago (+0.2 s)", batt="76 %, discharging, 3.94 V, 27 °C",
                       internal="5.2 GB free of 12 GB", sd="117 GB free of 119 GB")
             self.sstate = st
@@ -1544,11 +2559,9 @@ class Launcher:
     def setting_rows(self):
         st, uc = self.sstate, self.ucfg
         rows = [("section", "CONNECTIONS"),
-                ("toggle", "Wi-Fi", self.wifi or ("on, not connected" if st["wifi"] else "off"),
-                 st["wifi"], lambda: self.set_radio("wlan", not self.sstate["wifi"])),
-                ("nav", "Choose Wi-Fi network", "", self.open_wifi),
-                ("toggle", "Bluetooth", "on" if st["bt"] else "off", st["bt"],
-                 lambda: self.set_radio("bluetooth", not self.sstate["bt"])),
+                ("nav", "Wi-Fi", self.wifi or ("on, not connected" if st["wifi"] else "off"),
+                 self.open_wifi),
+                ("nav", "Bluetooth", self.bt_summary(), lambda: self.open_page("bluetooth")),
                 ("toggle", "Airplane mode", "all radios off", not st["wifi"] and not st["bt"],
                  lambda: self.set_radio("all", not (self.sstate["wifi"] or self.sstate["bt"]))),
                 ("section", "DISPLAY"),
@@ -1574,7 +2587,16 @@ class Launcher:
                   lambda: self.ucfg_set("sleep", not self.ucfg.get("sleep", False)) if can_suspend()
                   else self.say("FLASH BOOT V24 FIRST")),
                  ("info", "Battery", st["batt"]),
+                 ("choice", "Low battery warning at", [("15 %", 15), ("20 %", 20), ("25 %", 25), ("30 %", 30)],
+                  int(uc.get("battery_warn", 20)), lambda v: self.set_ucfg("battery_warn", v)),
+                 ("choice", "Turn off safely at", [("3 %", 3), ("5 %", 5), ("8 %", 8), ("10 %", 10)],
+                  int(uc.get("battery_shutdown", 5)), lambda v: self.set_ucfg("battery_shutdown", v)),
                  ("nav", "Restart or power off", "", self.open_power),
+                 ("section", "SCREEN LOCK"),
+                 ("toggle", "Lock with a PIN", "asked for when the screen turns on", lock_enabled(),
+                  lambda: self.start_pinflow("disable" if lock_enabled() else "enable")),
+                 ] + ([("nav", "Change PIN", "", lambda: self.start_pinflow("change")),
+                       ("nav", "Lock now", "", self.lock_now)] if lock_enabled() else []) + [
                  ("section", "DATE & TIME"),
                  ("info", "Now", time.strftime("%a %d %b %Y, " + self.clock_fmt(True))),
                  ("nav", "Time zone", st["tz"].replace("_", " "), lambda: self.open_page("timezone")),
@@ -1591,6 +2613,7 @@ class Launcher:
                  ("info", "Internal", st["internal"]),
                  ("info", "SD card", st["sd"]),
                  ("section", "ABOUT"),
+                 ("nav", "Software updates", self.upd_summary(), lambda: self.open_page("updates")),
                  ("nav", "About this tablet", "", lambda: self.open_page("about"))]
         return rows
 
@@ -1679,6 +2702,18 @@ class Launcher:
         if self.page:
             self.page_stack.append((self.page, self.pscroll))
         self.page, self.pscroll = name, 0
+        if name == "updates":
+            lst, _ = self.upd_data()
+            if not self.args.demo and time.time() - (lst.get("checked") or 0) > 6 * 3600:
+                self.upd_check()
+        if name == "bluetooth":
+            self.bt_backend()
+            self.bt_refresh()
+            self.bt_scan()
+        if name == "wifi":
+            self.wifi_backend()
+            self.wentry = None
+            self.wifi_scan(scan=True)
         if name == "timezone":
             # start with the current zone in view
             rows = self.tz_rows()
@@ -1687,6 +2722,11 @@ class Launcher:
         self.dirty = True
 
     def page_back(self):
+        if self.page == "lockpin":
+            self.pinflow = None
+        if self.page == "wifi" and getattr(self, "wentry", None):
+            self.wifi_cancel()
+            return
         if getattr(self, "page_stack", None):
             self.page, self.pscroll = self.page_stack.pop()
         else:
@@ -1760,23 +2800,42 @@ class Launcher:
                                                 (back.centerx - k * 0.5, back.centery),
                                                 (back.centerx + k * 0.4, back.centery + k)], max(3, int(4 * s)))
         self.hit(back, self.page_back, key="page-back")
-        title = {"settings": "SETTINGS", "timezone": "TIME ZONE", "about": "ABOUT"}.get(self.page, "")
+        title = {"settings": "SETTINGS", "timezone": "TIME ZONE", "about": "ABOUT",
+                 "wifi": "WI-FI", "bluetooth": "BLUETOOTH", "lockpin": "SCREEN LOCK",
+                 "updates": "SOFTWARE UPDATES"}.get(self.page, "")
         self.text(title, "mono", 18, TEXT, (back.right + int(18 * s), head.centery), "midleft", track=3)
+        area = pg.Rect(pad, head.bottom + pad, self.W - 2 * pad, self.H - head.bottom - 2 * pad)
+        self.r_page = area
+        if self.page == "lockpin" and self.pinflow:
+            self.page_h = 0
+            self.draw_pinflow(area)
+            return
+        if self.page == "wifi" and self.wentry:
+            self.page_h = 0
+            self.draw_wifi_entry(area)
+            return
         if self.page == "settings":
             rows = self.setting_rows()
         elif self.page == "timezone":
             rows = self.tz_rows()
+        elif self.page == "wifi":
+            rows = self.wifi_rows()
+        elif self.page == "bluetooth":
+            rows = self.bt_rows()
+        elif self.page == "updates":
+            rows = self.upd_rows()
         else:
             rows = self.about_rows()
-        area = pg.Rect(pad, head.bottom + pad, self.W - 2 * pad, self.H - head.bottom - 2 * pad)
-        self.r_page = area
-        heights = {"section": 44, "toggle": 72, "nav": 64, "info": 60, "choice": 112, "slider": 80, "zone": 60}
+        heights = {"section": 44, "toggle": 72, "nav": 64, "info": 60, "choice": 112, "slider": 80, "zone": 60,
+                   "net": 76, "note": 76, "wbusy": 60, "bt": 76}
         total = sum(int(heights[r[0]] * s) for r in rows)
         self.page_h = total
         self.pscroll = max(0, min(self.pscroll, max(0, total - area.height)))
+        scrolls = total > area.height
+        sb_w = int(44 * s)
         self.screen.set_clip(area)
         y = area.top - self.pscroll
-        w = area.width - int(10 * s)
+        w = area.width - (sb_w + int(12 * s) if scrolls else int(10 * s))
         for i, r in enumerate(rows):
             h = int(heights[r[0]] * s)
             rect = pg.Rect(area.left, y, w, h)
@@ -1785,10 +2844,36 @@ class Launcher:
                 continue
             self.draw_row(r, rect, area, i)
         self.screen.set_clip(None)
-        if total > area.height:
-            bar_h = max(int(40 * s), int(area.height * area.height / total))
-            by = area.top + int((area.height - bar_h) * self.pscroll / max(1, total - area.height))
-            pg.draw.rect(self.screen, LINE, (area.right - max(3, int(4 * s)), by, max(3, int(4 * s)), bar_h))
+        if scrolls:
+            self.draw_scrollbar(pg.Rect(area.right - sb_w, area.top, sb_w, area.height), total)
+
+    def draw_scrollbar(self, track, total):
+        """A wide bar for fingers: drag the thumb, or touch the track to jump there."""
+        pg, s = self.pg, self.s
+        pg.draw.rect(self.screen, BG, track)
+        pg.draw.rect(self.screen, LINE, track, 1)
+        th = max(int(70 * s), int(track.height * track.height / total))
+        span = max(1, total - track.height)
+        ty = track.top + int((track.height - th) * self.pscroll / span)
+        thumb = pg.Rect(track.left + 3, ty, track.width - 6, th)
+        active = self.sbar is not None
+        pg.draw.rect(self.screen, PANEL_HI if active else PANEL, thumb)
+        pg.draw.rect(self.screen, ACCENT if active else DIM, thumb, 2 if active else 1)
+        for k in (-1, 0, 1):                    # grip
+            yy = thumb.centery + k * int(7 * s)
+            pg.draw.line(self.screen, ACCENT if active else DIM, (thumb.left + int(10 * s), yy),
+                         (thumb.right - int(10 * s), yy), max(2, int(2 * s)))
+        self.r_sbar, self.sb_thumb = track, thumb
+        self.sb_total = total
+
+    def sbar_to(self, y):
+        tr, th = self.r_sbar, self.sb_thumb
+        if tr is None:
+            return
+        top = max(tr.top, min(tr.bottom - th.height, y - self.sbar["off"]))
+        frac = (top - tr.top) / max(1, tr.height - th.height)
+        self.pscroll = int(frac * max(0, self.sb_total - tr.height))
+        self.dirty = True
 
     def draw_row(self, r, rect, clip, i):
         pg, s = self.pg, self.s
@@ -1863,6 +2948,63 @@ class Launcher:
                                  muted=self.muted or not ok, on_icon=self.toggle_mute if ok else None)
             else:
                 self.draw_slider(sr, "bright", "sun", self.bright or 0, f"{int(round((self.bright or 0) * 100))}%")
+        elif kind == "net":
+            _, n, saved, connected = r
+            far = n.get("signal") is None
+            right = rect.right - int(12 * s)
+            col = ACCENT if connected else (DIM if far else TEXT)
+            if not far:
+                bx = self.draw_signal(right, rect.centery, n["signal"], ACCENT if connected else TEXT)
+                if n.get("secure"):
+                    self.draw_padlock(bx - int(18 * s), rect.centery - int(4 * s), DIM)
+                right = bx - int(34 * s)
+            self.text(self.fit(n["ssid"], "sans", 19, right - x), "sans", 19, col, (x, rect.top + int(12 * s)))
+            bits = []
+            if connected:
+                bits.append("CONNECTED")
+            elif saved:
+                bits.append("SAVED")
+            if far:
+                bits.append("NOT IN RANGE · TAP TO FORGET")
+            else:
+                bits.append("ENTERPRISE · NOT SUPPORTED" if n.get("eap") else
+                            ("SECURED" if n.get("secure") else "OPEN"))
+                if n.get("freq"):
+                    bits.append("5 GHZ" if n["freq"] > 4000 else "2.4 GHZ")
+            self.text(self.fit("  ·  ".join(bits), "mono", 11, right - x), "mono", 11,
+                      ACCENT if connected else DIM, (x, rect.bottom - int(14 * s)), "bottomleft", track=1)
+            self.hit(rect, lambda: self.wifi_tap(n, saved, connected),
+                     long_cb=(lambda: self.wifi_menu(n, saved, connected)) if saved else None,
+                     key=key, clip=clip)
+        elif kind == "bt":
+            _, d = r
+            right = rect.right - int(12 * s)
+            col = ACCENT if d["connected"] else TEXT
+            if not d["paired"] and d.get("rssi") is not None:
+                right = self.draw_signal(right, rect.centery, d["rssi"] + 10, TEXT) - int(14 * s)
+            elif d.get("battery") is not None:
+                t = self.text("%d%%" % d["battery"], "mono", 14, TEXT if d["battery"] > 20 else WARN,
+                              (right, rect.centery), "midright")
+                right = t.left - int(14 * s)
+            self.text(self.fit(d["name"], "sans", 19, right - x), "sans", 19, col, (x, rect.top + int(12 * s)))
+            bits = [d["kind"]]
+            if d["paired"]:
+                bits.append("CONNECTED" if d["connected"] else "NOT CONNECTED · TAP TO CONNECT")
+            else:
+                bits.append("TAP TO PAIR")
+            self.text(self.fit("  ·  ".join(bits), "mono", 11, right - x), "mono", 11,
+                      ACCENT if d["connected"] else DIM, (x, rect.bottom - int(14 * s)), "bottomleft", track=1)
+            self.hit(rect, lambda: self.bt_tap(d), long_cb=(lambda: self.bt_menu(d)) if d["paired"] else None,
+                     key=key, clip=clip)
+        elif kind == "note":
+            lines = self.wrap2(r[1], "sans", 17, rect.width - 20 * s)
+            yy = rect.top + int(12 * s)
+            for line in lines:
+                self.text(line, "sans", 17, DIM, (x, yy))
+                yy += int(26 * s)
+        elif kind == "wbusy":
+            dots = "." * (1 + int(time.monotonic() * 2) % 3)
+            self.text(r[1] + dots, "mono", 14, ACCENT, (x, rect.centery), "midleft", track=1)
         elif kind == "zone":
             _, city, region, cur, cb = r
             if cur:
@@ -1883,22 +3025,40 @@ class Launcher:
         self.log("miss", pos)
         return None
 
+    SLIDER_OPEN_S = 5           # an unlocked slider locks again after this long untouched
+
     def down(self, pos):
+        tap_slider = None
         if not self.modal:
+            if self.page and self.r_sbar is not None and self.r_sbar.collidepoint(pos):
+                th = self.sb_thumb
+                self.sbar = {"off": pos[1] - th.top if th.collidepoint(pos) else th.height // 2}
+                self.sbar_to(pos[1])
+                return
+            now = time.monotonic()
             for name, r in getattr(self, "slider_rects", {}).items():
                 if r.inflate(0, int(10 * self.s)).collidepoint(pos):
-                    self.slider = name
-                    self.slider_set(name, pos[0])
-                    return
+                    if self.slider_open.get(name, 0) > now:
+                        self.slider = name
+                        self.slider_set(name, pos[0])
+                        return
+                    tap_slider = name           # locked: a tap opens it; a drag scrolls the page
+                    break
+            if tap_slider is None and self.slider_open:
+                self.slider_open = {}           # touching anything else locks them again
         h = self.find_hit(pos)
         region = self.r_page if self.page else self.r_list
         self.press = {"pos": pos, "t": time.monotonic(),
                       "scroll": self.pscroll if self.page else self.scroll, "moved": False,
                       "hit": h, "key": h[3] if h else None, "long_done": False,
-                      "in_list": region is not None and region.collidepoint(pos) and not self.modal}
+                      "in_list": region is not None and region.collidepoint(pos) and not self.modal,
+                      "slider_tap": tap_slider}
         self.dirty = True
 
     def move(self, pos):
+        if self.sbar is not None:
+            self.sbar_to(pos[1])
+            return
         if self.slider:
             self.slider_set(self.slider, pos[0])
             return
@@ -1917,13 +3077,21 @@ class Launcher:
             self.dirty = True
 
     def up(self, pos):
+        if self.sbar is not None:
+            self.sbar = None
+            self.dirty = True
+            return
         if self.slider:
             self.slider_set(self.slider, pos[0], final=True)
+            self.slider_open[self.slider] = time.monotonic() + self.SLIDER_OPEN_S
             self.slider = None
             self.t_fast = time.monotonic()
             return
         p, self.press = self.press, None
         self.dirty = True
+        if p and p.get("slider_tap") and not p["moved"]:
+            self.slider_open = {p["slider_tap"]: time.monotonic() + self.SLIDER_OPEN_S}
+            return
         if not p or p["moved"] or p["long_done"] or not p["hit"]:
             return
         r, cb, _, _ = p["hit"]
@@ -1948,8 +3116,27 @@ class Launcher:
                             " ".join(str(x) for x in a) + "\n")
             self.logf.flush()
 
+    def wake_tap(self, ev):
+        """True if this touch only wakes a dark screen (backlight off by Car
+        Dash or the screen timeout): the screen comes on and the tap is not
+        passed on, so nothing opens by accident in the dark."""
+        pg = self.pg
+        down = ev.type == pg.FINGERDOWN or (ev.type == pg.MOUSEBUTTONDOWN and not getattr(ev, "touch", False))
+        if down and os.path.exists(os.path.join(RUN, "n564-backlight.off")):
+            spawn(["n564-screen", "on"])
+            self.waking = True
+            return True
+        if self.waking and ev.type in (pg.FINGERMOTION, pg.MOUSEMOTION):
+            return True
+        if self.waking and ev.type in (pg.FINGERUP, pg.MOUSEBUTTONUP):
+            self.waking = False
+            return True
+        return False
+
     def handle(self, ev):
         pg = self.pg
+        if self.wake_tap(ev):
+            return True
         if self.logf and ev.type not in (pg.NOEVENT,):
             name = pg.event.event_name(ev.type)
             d = {k: v for k, v in ev.__dict__.items() if k in ("x", "y", "pos", "button", "touch", "w", "h", "size")}
@@ -1991,6 +3178,25 @@ class Launcher:
             self.move(ev.pos)
         elif ev.type == pg.MOUSEBUTTONUP and not getattr(ev, "touch", False) and ev.button == 1:
             self.up(ev.pos)
+        elif ev.type == pg.TEXTINPUT and (self.locked or self.page == "lockpin"):
+            for c in ev.text:
+                if c.isdigit():
+                    (self.lock_key if self.locked else self.pin_key)(c)
+        elif ev.type == pg.KEYDOWN and (self.locked or self.page == "lockpin") and \
+                ev.key in (pg.K_BACKSPACE, pg.K_RETURN, pg.K_KP_ENTER):
+            (self.lock_key if self.locked else self.pin_key)("del" if ev.key == pg.K_BACKSPACE else "ok")
+        elif ev.type == pg.KEYDOWN and ev.key == pg.K_ESCAPE and self.locked:
+            if self.modal:
+                self.close_modal()
+        elif ev.type == pg.TEXTINPUT and self.page == "wifi" and getattr(self, "wentry", None):
+            for c in ev.text:
+                self.wifi_type(c)
+        elif ev.type == pg.KEYDOWN and self.page == "wifi" and getattr(self, "wentry", None) \
+                and ev.key in (pg.K_BACKSPACE, pg.K_RETURN, pg.K_KP_ENTER):
+            if ev.key == pg.K_BACKSPACE:
+                self.wifi_del()
+            else:
+                self.wifi_submit()
         elif ev.type == pg.KEYDOWN and ev.key == pg.K_ESCAPE:
             if self.modal:
                 self.close_modal()
@@ -2009,20 +3215,56 @@ class Launcher:
                 spawn(["swaymsg", "exec", "waybar"])
             self.watcher = SwayWatcher(self)
             self.watcher.start()
+            swaymsg("mode default")         # in case an earlier launcher died while locked
+        if lock_enabled() and not self.args.windowed:
+            self.lock_now()                 # a PIN is set: ask for it from the start
         last_idle_check = time.monotonic()
+        last_lock_check = 0
         while True:
-            busy = self.press is not None or self.slider is not None
+            busy = self.press is not None or self.slider is not None or self.sbar is not None \
+                or bool(self.slider_open)
             ev = pg.event.wait(50 if busy else 400)
             if POWER_MENU.is_set():
                 POWER_MENU.clear()
                 swaymsg(f"workspace {HOME_WS}")
                 self.page = None
                 self.open_power()
+            if OPEN_PAGE.is_set():
+                OPEN_PAGE.clear()
+                name = read(OPEN_FILE).strip()
+                if name == "lock":
+                    self.lock_now()
+                elif self.locked:
+                    pass
+                elif name in ("wifi", "bluetooth", "settings", "about", "timezone"):
+                    swaymsg(f"workspace {HOME_WS}")
+                    self.modal = None
+                    self.page, self.page_stack = None, []
+                    self.open_page(name)
+            if self.page == "wifi":
+                self.wifi_poll()
+            elif self.page == "bluetooth":
+                self.bt_poll()
+            elif self.page == "updates" and int(time.monotonic()) % 2 == 0:
+                self.dirty = True           # progress of a running install
             evs = ([ev] if ev.type != pg.NOEVENT else []) + pg.event.get()
             for e in evs:
                 if not self.handle(e):
                     return
             self.check_long_press()
+            if self.slider_open and not self.slider:
+                now = time.monotonic()
+                left = {k: v for k, v in self.slider_open.items() if v > now}
+                if left != self.slider_open:
+                    self.slider_open = left
+                    self.dirty = True
+            if self.locked:
+                if self.lock_wait() or int(time.monotonic()) != getattr(self, "_lock_sec", 0):
+                    self._lock_sec = int(time.monotonic())
+                    self.dirty = True       # countdown and clock
+                if not self.focused and not self.args.windowed and time.monotonic() - last_lock_check > 1:
+                    last_lock_check = time.monotonic()
+                    swaymsg(f"workspace {HOME_WS}")     # nothing gets in front while locked
             if self.focused and not busy and self.refresh():
                 self.dirty = True
             elif (not self.focused and not self.args.windowed and
@@ -2044,17 +3286,20 @@ class Launcher:
 
 
 POWER_MENU = threading.Event()      # set by SIGUSR1 from n564-powerkey (power key held)
+OPEN_PAGE = threading.Event()       # set by SIGUSR2: show the page named in RUN/n564-launcher.open
+OPEN_FILE = os.path.join(RUN, "n564-launcher.open")
 
 
 def main():
     # first thing: SIGUSR1's default action would end the launcher
     signal.signal(signal.SIGUSR1, lambda *_: POWER_MENU.set())
+    signal.signal(signal.SIGUSR2, lambda *_: OPEN_PAGE.set())
     ap = argparse.ArgumentParser(description="N564 touch launcher")
     ap.add_argument("--windowed", metavar="WxH")
     ap.add_argument("--demo", action="store_true", help="made-up apps and state")
     ap.add_argument("--screenshot", metavar="PNG", help="draw one frame to a file and exit")
     ap.add_argument("--size", default="600x938", help="size for --screenshot")
-    ap.add_argument("--page", help="with --screenshot: settings, timezone or about")
+    ap.add_argument("--page", help="with --screenshot: settings, timezone, about, wifi, wifi-entry, bluetooth or bluetooth-pair")
     ap.add_argument("--log", metavar="FILE", help="write input events to FILE (touch debugging)")
     args = ap.parse_args()
 
@@ -2073,7 +3318,23 @@ def main():
 
     app = Launcher(args)
     if args.screenshot:
-        if args.page:
+        if args.page in ("updates", "updates-run"):
+            app.open_page("updates")
+        elif args.page == "lock":
+            app.locked = True
+            app.lock_entry, app.lock_msg = "12", ""
+        elif args.page == "lockpin":
+            app.start_pinflow("enable")
+            app.pinflow["entry"] = "123"
+        elif args.page == "bluetooth-pair":
+            app.open_page("bluetooth")
+            app.bt.prompt = ("confirm", "482913", "Pixel 9")
+            app.bt_poll()
+        elif args.page == "wifi-entry":
+            app.open_page("wifi")
+            app.wifi_tap(app.wb.networks[-1], False, False)
+            app.wentry["text"] = "hunter2pass"
+        elif args.page:
             app.open_page(args.page)
         app.draw()
         app.pg.image.save(app.screen, args.screenshot)

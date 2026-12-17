@@ -71,13 +71,14 @@ systemctl daemon-reload
 systemctl enable rmtfs pd-mapper tqftpserv n564-gnss gpsd.socket gpsd
 systemctl enable n564-gps-time || true
 echo "== clock kept across power-off (PMIC RTC + saved offset), settings helper, low power mode"
-systemctl enable n564-rtc.service n564-rtc-save.timer n564-lowpower.service || true
+systemctl enable n564-rtc.service n564-rtc-save.timer n564-lowpower.service n564-battery.service || true
+[ -x /usr/local/sbin/n564-bootanim ] && systemctl enable n564-bootanim.service || true
 chmod 440 /etc/sudoers.d/n564-settings 2>/dev/null || true
 ln -sf /usr/local/sbin/n564-sleep /usr/local/bin/n564-sleep
 ln -sf /usr/local/sbin/n564-rtc /usr/local/bin/n564-rtc
 
 echo "== user groups"
-for g in sudo video input audio render plugdev netdev dialout; do
+for g in sudo video input audio render plugdev netdev dialout bluetooth; do
 	getent group $g >/dev/null && usermod -aG $g "$U" || true
 done
 
@@ -86,7 +87,7 @@ grep -q '^GSK_RENDERER=' /etc/environment 2>/dev/null || \
 	printf 'GSK_RENDERER=cairo\nGDK_DISABLE=gl,vulkan\n' >> /etc/environment
 
 echo "== touchscreen desktop: sway + waybar buttons + wofi launcher + wvkbd, autologin on tty1"
-for p in waybar wofi python3-pygame fonts-dejavu-core bluez exfatprogs pcmanfm udisks2 udiskie gvfs; do apt-get install -y --no-install-recommends "$p" || true; done
+for p in waybar wofi python3-pygame fonts-dejavu-core bluez exfatprogs udisks2 udiskie gvfs python3-pil; do apt-get install -y --no-install-recommends "$p" || true; done
 # undo an earlier Sxmo or Phosh attempt
 systemctl disable sxmo.service greetd.service 2>/dev/null || true
 rm -rf /etc/systemd/system/sxmo.service.d
@@ -108,7 +109,7 @@ seat * hide_cursor 2000
 # the top bar is started by n564-launcher once the home screen is up (no flash);
 # this starts it anyway if the launcher could not
 exec sh -c 'sleep 20; pgrep -x waybar >/dev/null || exec waybar'
-exec wvkbd-mobintl -L 200
+exec wvkbd-mobintl --hidden -L 200
 # touch home screen (n564-launcher; Terminal is one of its tiles)
 exec n564-launcher
 # volume keys change the volume (also with the screen off); the bar shows it
@@ -122,7 +123,7 @@ exec n564-powerkey
 exec n564-idle
 # turn the screen with the tablet (accelerometer); "Rotation Lock" in Apps toggles it
 exec n564-autorotate
-# mount SD cards and USB drives when inserted (/media/USER/LABEL); PCManFM shows them
+# mount SD cards and USB drives when inserted (/media/USER/LABEL); Files shows them
 exec udiskie
 # start on the home screen's own workspace, full screen from its first frame
 for_window [title="^Apps$"] fullscreen enable
@@ -133,7 +134,7 @@ grep -q n564-autorotate "$H/.config/sway/config" || printf '%s\n' \
 	'# turn the screen with the tablet (accelerometer); "Rotation Lock" in Apps toggles it' \
 	'exec n564-autorotate' >> "$H/.config/sway/config"
 grep -q 'exec udiskie' "$H/.config/sway/config" || printf '%s\n' \
-	'# mount SD cards and USB drives when inserted (/media/USER/LABEL); PCManFM shows them' \
+	'# mount SD cards and USB drives when inserted (/media/USER/LABEL); Files shows them' \
 	'exec udiskie' >> "$H/.config/sway/config"
 # USB serial console without the /dev/console lock: when systemd sets up a
 # getty's terminal it locks /dev/console, and opening ttyGS0 only completes once
@@ -144,21 +145,14 @@ rm -f /etc/systemd/system/serial-getty@ttyGS0.service.d/after-tty1.conf
 printf '[Service]\nStandardInput=null\nStandardOutput=journal\nTTYReset=no\nTTYVHangup=no\nTTYVTDisallocate=no\nUtmpIdentifier=\n' > /etc/systemd/system/serial-getty@ttyGS0.service.d/no-console-lock.conf
 # Bluetooth: give hci0 its factory address at every boot
 systemctl enable n564-bt-addr.service || true
-# Wi-Fi picker: let the desktop user drive wpa_supplicant (group netdev)
+# Wi-Fi (Settings › Wi-Fi on the home screen): let the desktop user drive wpa_supplicant (group netdev)
 /usr/local/bin/n564-wifi --setup || true
-# existing waybar configs: tapping the Wi-Fi name opens the picker
+# existing waybar configs: tapping the Wi-Fi name opens Settings › Wi-Fi
 grep -q n564-wifi "$H/.config/waybar/config" 2>/dev/null || \
-	sed -i 's|"format-disconnected": "no Wi-Fi", "tooltip": false }|"format-disconnected": "no Wi-Fi", "tooltip": false, "on-click": "pkill -f n564-wifi \|\| n564-wifi" }|' "$H/.config/waybar/config"
+	sed -i 's|"format-disconnected": "no Wi-Fi", "tooltip": false }|"format-disconnected": "no Wi-Fi", "tooltip": false, "on-click": "n564-wifi" }|' "$H/.config/waybar/config"
+sed -i 's/"on-click": "pkill -f n564-wifi || n564-wifi"/"on-click": "n564-wifi"/' "$H/.config/waybar/config" 2>/dev/null || true
 install -d /usr/local/share/applications
-cat > /usr/local/share/applications/n564-wifi.desktop <<'DESK'
-[Desktop Entry]
-Type=Application
-Name=Wi-Fi
-Comment=Choose a Wi-Fi network
-Exec=n564-wifi
-Icon=network-wireless
-Terminal=false
-DESK
+rm -f /usr/local/share/applications/n564-wifi.desktop
 cat > /usr/local/share/applications/n564-rotation-lock.desktop <<'DESK'
 [Desktop Entry]
 Type=Application
@@ -187,7 +181,7 @@ chown "$U:$U" "$H/.bashrc"
 	"custom/close": { "format": "Close", "on-click": "swaymsg kill", "tooltip": false },
 	"clock": { "format": "{:%a %d %b  %H:%M}", "tooltip": false },
 	"battery": { "format": "{capacity}%", "format-charging": "{capacity}% +", "tooltip": false },
-	"network": { "interface": "wlan0", "format-wifi": "{essid}", "format-disconnected": "no Wi-Fi", "tooltip": false, "on-click": "pkill -f n564-wifi || n564-wifi" }
+	"network": { "interface": "wlan0", "format-wifi": "{essid}", "format-disconnected": "no Wi-Fi", "tooltip": false, "on-click": "n564-wifi" }
 }
 BAR
 [ -e "$H/.config/waybar/style.css" ] || cat > "$H/.config/waybar/style.css" <<'CSS'
@@ -230,7 +224,7 @@ chown "$U:$U" "$H/.bash_profile"
 mkdir -p "$H/.config/systemd/user/default.target.wants"
 ln -sf /etc/systemd/user/n564-autobrightness.service "$H/.config/systemd/user/default.target.wants/"
 echo "== desktop audio: PipeWire with the N564 UCM profile (/usr/share/alsa/ucm2/MiTAC/N564)"
-for p in pipewire pipewire-pulse pipewire-alsa wireplumber alsa-ucm-conf; do apt-get install -y --no-install-recommends "$p" || true; done
+for p in pipewire pipewire-pulse pipewire-alsa wireplumber alsa-ucm-conf libspa-0.2-bluetooth; do apt-get install -y --no-install-recommends "$p" || true; done
 systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service 2>/dev/null || true
 usermod -aG audio "$U" || true
 echo "== the terminal is called Terminal in the app list (not Foot)"
